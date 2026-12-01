@@ -1,3 +1,4 @@
+import { loggerService } from '@logger'
 import { HStack } from '@renderer/components/Layout'
 import { useAssistant } from '@renderer/hooks/useAssistant'
 import { useMessageOperations } from '@renderer/hooks/useMessageOperations'
@@ -15,6 +16,8 @@ import styled from 'styled-components'
 
 import MessageGroupModelList from './MessageGroupModelList'
 import MessageGroupSettings from './MessageGroupSettings'
+
+const logger = loggerService.withContext('MessageGroupMenuBar')
 
 interface Props {
   multiModelMessageStyle: MultiModelMessageStyle
@@ -81,7 +84,7 @@ const MessageGroupMenuBar: FC<Props> = ({
       try {
         await regenerateAssistantMessage(msg, assistant)
       } catch (e) {
-        // swallow per-item errors to continue others
+        logger.warn(`Failed to retry message ${msg.id} in group retry`, e as Error)
       }
     }
   }

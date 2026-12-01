@@ -139,10 +139,20 @@ export default class AiProvider {
       delete generateParams.experimental_transform
       const result = await executor.generateText(generateParams as Parameters<typeof executor.generateText>[0])
       const finalText = result.text || ''
-      const usage = result.usage
+      const reasoningText =
+        typeof (result as { reasoningText?: unknown }).reasoningText === 'string'
+          ? (result as { reasoningText: string }).reasoningText
+          : ''
+      const rawUsage = (result as { totalUsage?: any; usage?: any }).totalUsage ?? result.usage
+      const normalizedUsage = normalizeSdkUsage(rawUsage)
 
       if (middlewareConfig.onChunk) {
-        const response = { text: finalText, usage } as any
+        const response = { text: finalText, reasoning_content: reasoningText, usage: normalizedUsage } as any
+        if (reasoningText) {
+          await Promise.resolve(middlewareConfig.onChunk({ type: ChunkType.THINKING_START }))
+          await Promise.resolve(middlewareConfig.onChunk({ type: ChunkType.THINKING_DELTA, text: reasoningText }))
+          await Promise.resolve(middlewareConfig.onChunk({ type: ChunkType.THINKING_COMPLETE, text: reasoningText }))
+        }
         await Promise.resolve(middlewareConfig.onChunk({ type: ChunkType.TEXT_START }))
         if (finalText) {
           await Promise.resolve(
@@ -160,7 +170,7 @@ export default class AiProvider {
         )
       }
 
-      return { getText: () => finalText, usage }
+      return { getText: () => finalText, usage: rawUsage }
     }
 
     if (middlewareConfig.onChunk) {
@@ -199,12 +209,14 @@ export default class AiProvider {
       }
 
       if (nonStream) {
-        for (const chunk of bufferedChunks) await Promise.resolve(middlewareConfig.onChunk(chunk))
+        for (const chunk of coalesceBufferedChunks(bufferedChunks)) {
+          await Promise.resolve(middlewareConfig.onChunk(chunk))
+        }
       }
 
       return {
         getText: () => finalText,
-        usage: await streamResult.totalUsage
+        usage: normalizeSdkUsage(await streamResult.totalUsage) ?? (await streamResult.totalUsage)
       }
     }
 
@@ -230,7 +242,7 @@ export default class AiProvider {
       const usage = await streamResult.totalUsage
       return {
         getText: () => finalText,
-        usage
+        usage: normalizeSdkUsage(usage) ?? usage
       }
     } catch (error) {
       if (streamError) {
@@ -239,4 +251,71 @@ export default class AiProvider {
       throw error
     }
   }
+}
+
+const isFiniteTokenCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+
+export const normalizeSdkUsage = (raw: any) => {
+  if (!raw || typeof raw !== 'object') return undefined
+  const promptTokens = isFiniteTokenCount(raw.prompt_tokens)
+    ? raw.prompt_tokens
+    : isFiniteTokenCount(raw.inputTokens)
+      ? raw.inputTokens
+      : isFiniteTokenCount(raw.promptTokens)
+        ? raw.promptTokens
+        : undefined
+  const completionTokens = isFiniteTokenCount(raw.completion_tokens)
+    ? raw.completion_tokens
+    : isFiniteTokenCount(raw.outputTokens)
+      ? raw.outputTokens
+      : isFiniteTokenCount(raw.completionTokens)
+        ? raw.completionTokens
+        : undefined
+  const totalTokens = isFiniteTokenCount(raw.total_tokens)
+    ? raw.total_tokens
+    : isFiniteTokenCount(raw.totalTokens)
+      ? raw.totalTokens
+      : promptTokens !== undefined && completionTokens !== undefined
+        ? promptTokens + completionTokens
+        : undefined
+
+  if (promptTokens === undefined && completionTokens === undefined && totalTokens === undefined) {
+    return undefined
+  }
+
+  return {
+    ...raw,
+    ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}),
+    ...(completionTokens !== undefined ? { completion_tokens: completionTokens } : {}),
+    ...(totalTokens !== undefined ? { total_tokens: totalTokens } : {})
+  }
+}
+
+export const coalesceBufferedChunks = (chunks: readonly Chunk[]): Chunk[] => {
+  const result: Chunk[] = []
+  for (const chunk of chunks) {
+    const prev = result[result.length - 1]
+    if (chunk.type === ChunkType.TEXT_DELTA && prev?.type === ChunkType.TEXT_DELTA) {
+      const nextText =
+        chunk.textMode === 'delta' && prev.textMode === 'delta' ? `${prev.text}${chunk.text}` : chunk.text
+      result[result.length - 1] = {
+        ...prev,
+        ...chunk,
+        text: nextText,
+        providerMetadata: chunk.providerMetadata ?? prev.providerMetadata
+      }
+      continue
+    }
+    if (chunk.type === ChunkType.THINKING_DELTA && prev?.type === ChunkType.THINKING_DELTA) {
+      // AiSdkToChunkAdapter emits THINKING_DELTA as cumulative reasoningContent
+      result[result.length - 1] = {
+        ...prev,
+        ...chunk,
+        text: chunk.text
+      }
+      continue
+    }
+    result.push(chunk)
+  }
+  return result
 }

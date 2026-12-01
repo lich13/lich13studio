@@ -123,13 +123,7 @@ export const getRestoreProgressLabel = (key: string): string => {
 }
 
 const sidebarIconKeyMap = {
-  assistants: 'assistants.title',
-  agents: 'agent.sidebar_title',
-  store: 'assistants.presets.title',
-  translate: 'translate.title',
-  knowledge: 'knowledge.title',
-  files: 'files.title',
-  code_tools: 'code.title'
+  assistants: 'assistants.title'
 } as const
 
 export const getSidebarIconLabel = (key: string): string => {

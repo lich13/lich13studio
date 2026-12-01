@@ -1,9 +1,8 @@
 import { loggerService } from '@logger'
-import Scrollbar from '@renderer/components/Scrollbar'
 import { MessageEditingProvider } from '@renderer/context/MessageEditingContext'
-import { useChatContext } from '@renderer/hooks/useChatContext'
+import { useIsMultiSelectMode } from '@renderer/hooks/useChatContext'
 import { useMessageOperations } from '@renderer/hooks/useMessageOperations'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
 import type { MultiModelMessageStyle } from '@renderer/store/settings'
@@ -31,8 +30,10 @@ const MessageGroup = ({ messages, topic, registerMessageElement }: Props) => {
 
   // Hooks
   const { editMessage } = useMessageOperations(topic)
-  const { multiModelMessageStyle: multiModelMessageStyleSetting, gridColumns, gridPopoverTrigger } = useSettings()
-  const { isMultiSelectMode } = useChatContext(topic)
+  const multiModelMessageStyleSetting = useSetting('multiModelMessageStyle')
+  const gridColumns = useSetting('gridColumns')
+  const gridPopoverTrigger = useSetting('gridPopoverTrigger')
+  const isMultiSelectMode = useIsMultiSelectMode()
   const { setTimeoutTimer } = useTimer()
 
   const isGrouped = isMultiSelectMode ? false : messageLength > 1 && messages.every((m) => m.role === 'assistant')
@@ -309,7 +310,7 @@ const GroupContainer = styled.div`
   }
 `
 
-const GridContainer = styled(Scrollbar)<{ $count: number; $gridColumns: number }>`
+const GridContainer = styled.div<{ $count: number; $gridColumns: number }>`
   width: 100%;
   display: grid;
   overflow-y: visible;
@@ -319,6 +320,9 @@ const GridContainer = styled(Scrollbar)<{ $count: number; $gridColumns: number }
     padding-bottom: 4px;
     grid-template-columns: repeat(${({ $count }) => $count}, minmax(420px, 1fr));
     overflow-x: auto;
+    html[data-runtime='android'] & {
+      grid-template-columns: repeat(${({ $count }) => $count}, minmax(min(300px, 84vw), 1fr));
+    }
   }
   &.fold,
   &.vertical {
@@ -331,6 +335,9 @@ const GridContainer = styled(Scrollbar)<{ $count: number; $gridColumns: number }
       minmax(0, 1fr)
     );
     grid-template-rows: auto;
+    html[data-runtime='android'] & {
+      grid-template-columns: repeat(1, minmax(0, 1fr));
+    }
   }
 
   &.multi-select-mode {

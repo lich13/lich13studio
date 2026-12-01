@@ -101,7 +101,7 @@
 
 .animation-shimmer {
   --color-shimmer-mid: var(--color-text-1);
-  --color-shimmer-end: color-mix(in srgb, var(--color-text-1) 25%, transparent);
+  --color-shimmer-end: var(--color-shimmer-end, rgba(128, 128, 128, 0.25));
   background: linear-gradient(to left, var(--color-shimmer-end), var(--color-shimmer-mid), var(--color-shimmer-end));
   background-size: 200% 100%;
   background-clip: text;
@@ -125,4 +125,47 @@
   display: block;
   white-space: nowrap;
   animation: animation-reveal 0.5s linear both;
+}
+
+@keyframes animation-lightbulb-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.animation-lightbulb-active {
+  animation: animation-lightbulb-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes animation-lightbulb-soft-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.animation-lightbulb-soft-active {
+  animation: animation-lightbulb-soft-pulse 2s ease-in-out infinite;
+}
+
+@keyframes animation-block-enter {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animation-block-enter {
+  animation: animation-block-enter 0.25s cubic-bezier(0.22, 1, 0.36, 1) both;
 }

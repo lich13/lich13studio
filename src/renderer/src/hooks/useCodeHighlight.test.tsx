@@ -287,4 +287,50 @@ describe('useCodeHighlight + ShikiStreamService streaming & cache lifecycle', ()
     expect(callsAfterGamma - callsBeforeGamma).toBe(1)
     expect(container.textContent).toBe('const gamma = 3')
   })
+
+  it('rebuilds full source on missingTokenizer or worker fallback instead of returning recall=-1 on a delta suffix', async () => {
+    vi.spyOn(shikiStreamService, 'highlightCodeChunk')
+      .mockResolvedValueOnce({
+        lines: [[{ content: 'const a = 1', offset: 0 }]],
+        recall: 0
+      })
+      .mockResolvedValueOnce({
+        lines: [],
+        recall: 0,
+        missingTokenizer: true
+      })
+      .mockResolvedValueOnce({
+        lines: [[{ content: 'const a = 1', offset: 0 }], [{ content: 'const b = 2', offset: 0 }]],
+        recall: 0
+      })
+      .mockResolvedValueOnce({
+        lines: [[{ content: '\nconst c = 3', offset: 0 }]],
+        recall: 0,
+        fallback: true
+      })
+
+    const r1 = await shikiStreamService.highlightStreamingCode('const a = 1', 'ts', 'one-light', 'caller-evict')
+    expect(r1.recall).toBe(-1)
+    expect(r1.lines).toHaveLength(1)
+
+    // Append triggers missingTokenizer -> service rebuilds full source with recall=-1
+    const r2 = await shikiStreamService.highlightStreamingCode(
+      'const a = 1\nconst b = 2',
+      'ts',
+      'one-light',
+      'caller-evict'
+    )
+    expect(r2.recall).toBe(-1)
+    expect(r2.lines.map((l) => l.map((t) => t.content).join(''))).toEqual(['const a = 1', 'const b = 2'])
+
+    // Append triggers fallback -> service rebuilds FULL plain-text lines (all 3 lines, NOT just the delta suffix!)
+    const r3 = await shikiStreamService.highlightStreamingCode(
+      'const a = 1\nconst b = 2\nconst c = 3',
+      'ts',
+      'one-light',
+      'caller-evict'
+    )
+    expect(r3.recall).toBe(-1)
+    expect(r3.lines.map((l) => l.map((t) => t.content).join(''))).toEqual(['const a = 1', 'const b = 2', 'const c = 3'])
+  })
 })

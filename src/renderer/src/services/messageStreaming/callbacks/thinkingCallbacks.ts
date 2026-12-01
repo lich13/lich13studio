@@ -39,6 +39,41 @@ export const createThinkingCallbacks = (deps: ThinkingCallbacksDependencies) => 
   const getCurrentThinkingMillis = () =>
     accumulatedThinkingMillis + (thinkingSegmentStartedAt > 0 ? performance.now() - thinkingSegmentStartedAt : 0)
 
+  const startThinkingBlock = async () => {
+    if (thinkingSegmentStartedAt === 0) {
+      thinkingSegmentStartedAt = performance.now()
+    }
+
+    if (blockManager.hasInitialPlaceholder && blockManager.initialPlaceholderBlockId) {
+      const changes: Partial<MessageBlock> = {
+        type: MessageBlockType.THINKING,
+        content: completedThinkingContent,
+        status: MessageBlockStatus.STREAMING,
+        thinking_millsec: accumulatedThinkingMillis
+      }
+      thinkingBlockId = blockManager.initialPlaceholderBlockId
+      blockManager.smartBlockUpdate(thinkingBlockId, changes, MessageBlockType.THINKING, false)
+    } else if (!thinkingBlockId) {
+      const newBlock = createThinkingBlock(assistantMsgId, '', {
+        status: MessageBlockStatus.STREAMING,
+        thinking_millsec: 0
+      })
+      thinkingBlockId = newBlock.id
+      await blockManager.handleBlockTransition(newBlock, MessageBlockType.THINKING)
+    } else {
+      blockManager.smartBlockUpdate(
+        thinkingBlockId,
+        {
+          content: completedThinkingContent,
+          status: MessageBlockStatus.STREAMING,
+          thinking_millsec: accumulatedThinkingMillis
+        },
+        MessageBlockType.THINKING,
+        false
+      )
+    }
+  }
+
   return {
     // 获取当前思考时间（用于停止回复时保留思考时间）
     getCurrentThinkingInfo: () => ({
@@ -46,42 +81,12 @@ export const createThinkingCallbacks = (deps: ThinkingCallbacksDependencies) => 
       millsec: getCurrentThinkingMillis()
     }),
 
-    onThinkingStart: async () => {
-      if (thinkingSegmentStartedAt === 0) {
-        thinkingSegmentStartedAt = performance.now()
-      }
+    onThinkingStart: startThinkingBlock,
 
-      if (blockManager.hasInitialPlaceholder) {
-        const changes: Partial<MessageBlock> = {
-          type: MessageBlockType.THINKING,
-          content: completedThinkingContent,
-          status: MessageBlockStatus.STREAMING,
-          thinking_millsec: accumulatedThinkingMillis
-        }
-        thinkingBlockId = blockManager.initialPlaceholderBlockId!
-        blockManager.smartBlockUpdate(thinkingBlockId, changes, MessageBlockType.THINKING, true)
-      } else if (!thinkingBlockId) {
-        const newBlock = createThinkingBlock(assistantMsgId, '', {
-          status: MessageBlockStatus.STREAMING,
-          thinking_millsec: 0
-        })
-        thinkingBlockId = newBlock.id
-        await blockManager.handleBlockTransition(newBlock, MessageBlockType.THINKING)
-      } else {
-        blockManager.smartBlockUpdate(
-          thinkingBlockId,
-          {
-            content: completedThinkingContent,
-            status: MessageBlockStatus.STREAMING,
-            thinking_millsec: accumulatedThinkingMillis
-          },
-          MessageBlockType.THINKING,
-          true
-        )
+    onThinkingChunk: async (text: string) => {
+      if (!thinkingBlockId) {
+        await startThinkingBlock()
       }
-    },
-
-    onThinkingChunk: (text: string) => {
       if (thinkingBlockId) {
         const combinedContent = joinThinkingContent(completedThinkingContent, text)
         const blockChanges: Partial<MessageBlock> = {

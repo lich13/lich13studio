@@ -12,7 +12,7 @@ const SERVICE_CONFIG = {
   },
   DEGRADATION_CACHE: {
     MAX_SIZE: 500,
-    TTL: 1000 * 60 * 60 * 12
+    TTL: 1000 * 60
   },
   WORKER: {
     MAX_INIT_RETRY: 2,
@@ -33,6 +33,8 @@ export type ShikiPreProperties = {
 export interface HighlightChunkResult {
   lines: ThemedToken[][]
   recall: number
+  missingTokenizer?: boolean
+  fallback?: boolean
 }
 
 function createPlainTextLines(chunk: string): ThemedToken[][] {
@@ -75,7 +77,30 @@ class ShikiStreamService {
       reject: (reason?: any) => void
     }
   >()
+  private callerGenerations = new Map<string, number>()
+  private callerQueues = new Map<string, Promise<unknown>>()
   private requestId = 0
+
+  private getCallerGeneration(callerId: string): number {
+    return this.callerGenerations.get(callerId) ?? 0
+  }
+
+  private bumpCallerGeneration(callerId: string): number {
+    const next = this.getCallerGeneration(callerId) + 1
+    this.callerGenerations.set(callerId, next)
+    return next
+  }
+
+  private handleWorkerFailure(reason: Error) {
+    const worker = this.worker
+    this.worker = null
+    worker?.terminate()
+    for (const [, pending] of this.pendingRequests) {
+      pending.reject(reason)
+    }
+    this.pendingRequests.clear()
+    this.codeCache.clear()
+  }
 
   private workerDegradationCache = new LRUCache<string, boolean>({
     max: SERVICE_CONFIG.DEGRADATION_CACHE.MAX_SIZE,
@@ -127,6 +152,18 @@ class ShikiStreamService {
           } else {
             pendingRequest.resolve(result)
           }
+        }
+
+        this.worker.onerror = (event) => {
+          const message = event?.message || 'Shiki worker crashed'
+          logger.error('Shiki worker runtime error:', new Error(message))
+          this.handleWorkerFailure(new Error(message))
+        }
+
+        this.worker.onmessageerror = () => {
+          const err = new Error('Shiki worker message deserialization error')
+          logger.error('Shiki worker message error:', err)
+          this.handleWorkerFailure(err)
         }
 
         await this.sendWorkerMessage({
@@ -254,7 +291,33 @@ class ShikiStreamService {
     theme: string,
     callerId: string
   ): Promise<HighlightChunkResult> {
+    const previous = this.callerQueues.get(callerId) ?? Promise.resolve()
+    const run = previous.catch(() => {}).then(() => this.runHighlightStreamingCode(code, language, theme, callerId))
+    this.callerQueues.set(callerId, run)
+    try {
+      return await run
+    } finally {
+      if (this.callerQueues.get(callerId) === run) {
+        this.callerQueues.delete(callerId)
+      }
+    }
+  }
+
+  private async runHighlightStreamingCode(
+    code: string,
+    language: string,
+    theme: string,
+    callerId: string
+  ): Promise<HighlightChunkResult> {
     const cacheKey = `${callerId}-${language}-${theme}`
+    if (this.workerDegradationCache.has(callerId)) {
+      this.codeCache.delete(cacheKey)
+      return {
+        lines: createPlainTextLines(code),
+        recall: -1
+      }
+    }
+
     const lastContent = this.codeCache.get(cacheKey)
 
     if (lastContent !== undefined && code.length === lastContent.length && code === lastContent) {
@@ -269,23 +332,58 @@ class ShikiStreamService {
 
     try {
       let result: HighlightChunkResult
+      let requestGeneration = this.getCallerGeneration(callerId)
 
       if (isAppend) {
         const chunk = code.slice(lastContent.length)
-        result = await this.highlightCodeChunk(chunk, language, theme, callerId)
+        result = await this.highlightCodeChunk(chunk, language, theme, callerId, true)
+
+        if (result.missingTokenizer) {
+          this.cleanupTokenizers(callerId)
+          requestGeneration = this.getCallerGeneration(callerId)
+          const rebuilt = await this.highlightCodeChunk(code, language, theme, callerId, false)
+          if (rebuilt.fallback && this.getCallerGeneration(callerId) === requestGeneration) {
+            this.cleanupTokenizers(callerId)
+          }
+          result = {
+            lines: rebuilt.lines,
+            recall: -1,
+            fallback: rebuilt.fallback
+          }
+        } else if (result.fallback) {
+          if (this.getCallerGeneration(callerId) === requestGeneration) {
+            this.cleanupTokenizers(callerId)
+          }
+          // Only return recall: -1 when rebuilding full plain-text lines from the full source
+          result = {
+            lines: createPlainTextLines(code),
+            recall: -1,
+            fallback: true
+          }
+        }
       } else {
         this.cleanupTokenizers(callerId)
         this.codeCache.delete(cacheKey)
+        requestGeneration = this.getCallerGeneration(callerId)
 
-        result = await this.highlightCodeChunk(code, language, theme, callerId)
+        const fullResult = await this.highlightCodeChunk(code, language, theme, callerId, false)
+        if (fullResult.fallback && this.getCallerGeneration(callerId) === requestGeneration) {
+          this.cleanupTokenizers(callerId)
+        }
         result = {
-          ...result,
-          recall: -1
+          lines: fullResult.lines,
+          recall: -1,
+          fallback: fullResult.fallback
         }
       }
 
-      this.codeCache.set(cacheKey, code)
-      return result
+      if (!result.fallback && this.getCallerGeneration(callerId) === requestGeneration) {
+        this.codeCache.set(cacheKey, code)
+      }
+      return {
+        lines: result.lines,
+        recall: result.recall
+      }
     } catch (error) {
       logger.error('Failed to highlight streaming code:', error as Error)
       throw error
@@ -296,7 +394,8 @@ class ShikiStreamService {
     chunk: string,
     language: string,
     theme: string,
-    callerId: string
+    callerId: string,
+    expectExisting = false
   ): Promise<HighlightChunkResult> {
     if (!this.workerDegradationCache.has(callerId) && (await this.ensureWorker())) {
       try {
@@ -305,10 +404,12 @@ class ShikiStreamService {
           callerId,
           chunk,
           language,
-          theme
+          theme,
+          expectExisting
         })) as HighlightChunkResult
       } catch (error) {
         this.workerDegradationCache.set(callerId, true)
+        this.cleanupTokenizers(callerId)
         logger.error(
           `Worker highlight failed for callerId ${callerId}, falling back to plain text lines:`,
           error as Error
@@ -318,11 +419,13 @@ class ShikiStreamService {
 
     return {
       lines: createPlainTextLines(chunk),
-      recall: 0
+      recall: 0,
+      fallback: true
     }
   }
 
   cleanupTokenizers(callerId: string): void {
+    this.bumpCallerGeneration(callerId)
     if (this.hasWorkerHighlighter()) {
       this.sendWorkerMessage({
         type: 'cleanup',
@@ -356,6 +459,8 @@ class ShikiStreamService {
     this.workerDegradationCache.clear()
     this.codeCache.clear()
     this.prePropsCache.clear()
+    this.callerGenerations.clear()
+    this.callerQueues.clear()
     this.workerInitPromise = null
     this.workerInitRetryCount = 0
   }

@@ -65,9 +65,28 @@
 
   --list-item-border-radius: 10px;
 
-  --color-status-success: green;
+  --color-status-success: #34d399;
   --color-status-error: var(--color-error);
-  --color-status-warning: #faad14;
+  --color-status-warning: #fbbf24;
+
+  --color-shimmer-end: rgba(255, 255, 245, 0.25);
+  --color-primary-bg-subtle: rgba(0, 185, 107, 0.05);
+  --color-primary-bg-soft: rgba(0, 185, 107, 0.12);
+  --color-primary-border-subtle: rgba(0, 185, 107, 0.22);
+  --color-primary-border-soft: rgba(0, 185, 107, 0.44);
+  --color-primary-ring: rgba(0, 185, 107, 0.18);
+  --color-error-bg-subtle: rgba(255, 77, 80, 0.05);
+  --color-error-bg-hover: rgba(255, 77, 80, 0.09);
+  --color-error-bg-soft: rgba(255, 77, 80, 0.14);
+  --color-error-border-subtle: rgba(255, 77, 80, 0.24);
+  --color-error-border-hover: rgba(255, 77, 80, 0.4);
+  --color-warning-ring: rgba(251, 191, 36, 0.22);
+  --color-link-bg-subtle: rgba(51, 140, 255, 0.06);
+  --color-link-bg-soft: rgba(51, 140, 255, 0.14);
+  --color-surface-glass: rgba(34, 34, 34, 0.72);
+  --color-input-elevated: #1c1c1c;
+  --color-flow-node-ring: rgba(255, 255, 255, 0.18);
+  --color-flow-node-ring-hover: rgba(255, 255, 255, 0.34);
 }
 
 [theme-mode='light'] {
@@ -108,7 +127,7 @@
   --color-link: #1677ff;
   --color-code-background: #e3e3e3;
   --color-inline-code-background: rgba(0, 0, 0, 0.06);
-  --color-inline-code-text: rgba(235, 87, 87);
+  --color-inline-code-text: rgb(214, 59, 59);
   --color-hover: var(--color-white-mute);
   --color-active: var(--color-white-soft);
   --color-frame-border: #ddd;
@@ -128,12 +147,35 @@
   --color-background-highlight-accent: rgba(255, 150, 50, 0.5);
 
   --navbar-background-mac: rgba(255, 255, 255, 0.55);
-  --navbar-background: rgba(244, 244, 244);
+  --navbar-background: rgb(244, 244, 244);
 
   --chat-background: transparent;
   --chat-background-user: rgba(0, 0, 0, 0.045);
   --chat-background-assistant: transparent;
   --chat-text-user: var(--color-text);
+
+  --color-status-success: #15803d;
+  --color-status-error: #dc2626;
+  --color-status-warning: #b45309;
+
+  --color-shimmer-end: rgba(0, 0, 0, 0.25);
+  --color-primary-bg-subtle: rgba(0, 185, 107, 0.04);
+  --color-primary-bg-soft: rgba(0, 185, 107, 0.1);
+  --color-primary-border-subtle: rgba(0, 185, 107, 0.2);
+  --color-primary-border-soft: rgba(0, 185, 107, 0.42);
+  --color-primary-ring: rgba(0, 185, 107, 0.16);
+  --color-error-bg-subtle: rgba(220, 38, 38, 0.04);
+  --color-error-bg-hover: rgba(220, 38, 38, 0.07);
+  --color-error-bg-soft: rgba(220, 38, 38, 0.12);
+  --color-error-border-subtle: rgba(220, 38, 38, 0.22);
+  --color-error-border-hover: rgba(220, 38, 38, 0.38);
+  --color-warning-ring: rgba(180, 83, 9, 0.18);
+  --color-link-bg-subtle: rgba(22, 119, 255, 0.05);
+  --color-link-bg-soft: rgba(22, 119, 255, 0.12);
+  --color-surface-glass: rgba(248, 248, 248, 0.85);
+  --color-input-elevated: #fbfbfb;
+  --color-flow-node-ring: rgba(0, 0, 0, 0.14);
+  --color-flow-node-ring-hover: rgba(0, 0, 0, 0.28);
 }
 
 [navbar-position='left'][theme-mode='light'] {

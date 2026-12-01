@@ -4,7 +4,7 @@ import { defineTool, registerTool, TopicType } from '@renderer/pages/home/Inputb
 const thinkingTool = defineTool({
   key: 'thinking',
   label: (t) => t('chat.input.thinking.label'),
-  visibleInScopes: [TopicType.Chat, TopicType.Session],
+  visibleInScopes: [TopicType.Chat],
   condition: ({ model }) => {
     return Boolean(model?.id)
   },

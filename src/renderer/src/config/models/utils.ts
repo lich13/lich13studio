@@ -1,4 +1,3 @@
-import { isEmbeddingModel, isRerankModel } from '@renderer/config/models/embedding'
 import { type Model, SystemProviderIds } from '@renderer/types'
 import type { OpenAIVerbosity, ValidOpenAIVerbosity } from '@renderer/types/aiCoreTypes'
 import { getLowerBaseModelName } from '@renderer/utils'
@@ -15,9 +14,7 @@ import {
 } from './openai'
 import { isQwenMTModel } from './qwen'
 import { isClaude45ReasoningModel } from './reasoning'
-import { isGenerateImageModel, isTextToImageModel, isVisionModel } from './vision'
-export const NOT_SUPPORTED_REGEX = /(?:^tts|whisper|speech)/i
-export const GEMINI_FLASH_MODEL_REGEX = new RegExp('gemini.*-flash.*$', 'i')
+import { isGenerateImageModel, isVisionModel } from './vision'
 
 export const withModelIdAndNameAsId = <T>(model: Model, fn: (model: Model) => T): { idResult: T; nameResult: T } => {
   const modelWithNameAsId = { ...model, id: model.name }
@@ -39,16 +36,6 @@ export function isSupportFlexServiceTierModel(model: Model): boolean {
 
 export function isSupportedFlexServiceTier(model: Model): boolean {
   return isSupportFlexServiceTierModel(model)
-}
-
-export function isSupportedModel(model: { id: string }): boolean {
-  if (!model) {
-    return false
-  }
-
-  const modelId = getLowerBaseModelName(model.id)
-
-  return !NOT_SUPPORTED_REGEX.test(modelId)
 }
 
 /**
@@ -128,56 +115,22 @@ export function isTemperatureTopPMutuallyExclusiveModel(model: Model | undefined
   return isClaude45ReasoningModel(model)
 }
 
-export function isGemmaModel(model?: Model): boolean {
-  if (!model) {
-    return false
-  }
-
-  const modelId = getLowerBaseModelName(model.id)
-  return modelId.includes('gemma-') || modelId.includes('gemma4') || model.group === 'Gemma'
-}
-
-export function isZhipuModel(model: Model): boolean {
+function isZhipuModel(model: Model): boolean {
   const modelId = getLowerBaseModelName(model.id)
   return modelId.includes('glm') || model.provider === SystemProviderIds.zhipu
 }
 
-export function isMoonshotModel(model: Model): boolean {
+function isMoonshotModel(model: Model): boolean {
   const modelId = getLowerBaseModelName(model.id)
   return ['moonshot', 'kimi'].some((m) => modelId.includes(m))
 }
 
-export function isKimi25Model(model: Model | undefined | null): boolean {
+function isKimi25Model(model: Model | undefined | null): boolean {
   if (!model) {
     return false
   }
   const modelId = getLowerBaseModelName(model.id)
   return modelId.includes('kimi-k2.5')
-}
-
-/**
- * 按 Qwen 系列模型分组
- * @param models 模型列表
- * @returns 分组后的模型
- */
-export function groupQwenModels(models: Model[]): Record<string, Model[]> {
-  return models.reduce(
-    (groups, model) => {
-      const modelId = getLowerBaseModelName(model.id)
-      // 匹配 Qwen 系列模型的前缀
-      const prefixMatch = modelId.match(/^(qwen(?:\d+\.\d+|2(?:\.\d+)?|-\d+b|-(?:max|coder|vl)))/i)
-      // 匹配 qwen2.5、qwen2、qwen-7b、qwen-max、qwen-coder 等
-      const groupKey = prefixMatch ? prefixMatch[1] : model.group || '其他'
-
-      if (!groups[groupKey]) {
-        groups[groupKey] = []
-      }
-      groups[groupKey].push(model)
-
-      return groups
-    },
-    {} as Record<string, Model[]>
-  )
 }
 
 // 模型集合功能测试
@@ -203,10 +156,6 @@ const NOT_SUPPORT_TEXT_DELTA_MODEL_REGEX = new RegExp('qwen-mt-(?:turbo|plus)')
 export const isNotSupportTextDeltaModel = (model: Model): boolean => {
   const modelId = getLowerBaseModelName(model.id)
   return NOT_SUPPORT_TEXT_DELTA_MODEL_REGEX.test(modelId)
-}
-
-export const isNotSupportSystemMessageModel = (model: Model): boolean => {
-  return isQwenMTModel(model) || isGemmaModel(model)
 }
 
 // Verbosity settings is only supported by GPT-5 and newer models
@@ -282,18 +231,6 @@ export const isGeminiModel = (model: Model) => {
   return modelId.includes('gemini')
 }
 
-export const isGrokModel = (model: Model) => {
-  const modelId = getLowerBaseModelName(model.id)
-  return modelId.includes('grok')
-}
-
-// zhipu 视觉推理模型用这组 special token 标记推理结果
-export const ZHIPU_RESULT_TOKENS = ['<|begin_of_box|>', '<|end_of_box|>'] as const
-
-export const agentModelFilter = (model: Model): boolean => {
-  return !isEmbeddingModel(model) && !isRerankModel(model) && !isTextToImageModel(model)
-}
-
 export const isMaxTemperatureOneModel = (model: Model): boolean => {
   if (isZhipuModel(model) || isAnthropicModel(model) || isMoonshotModel(model)) {
     return true
@@ -305,103 +242,4 @@ export const isMaxTemperatureOneModel = (model: Model): boolean => {
 export const isGemini3Model = (model: Model) => {
   const modelId = getLowerBaseModelName(model.id)
   return modelId.includes('gemini-3')
-}
-
-// major version, including 3.x
-export const isGemini3ThinkingTokenModel = (model: Model) => {
-  const modelId = getLowerBaseModelName(model.id)
-  return isGemini3Model(model) && !modelId.includes('image')
-}
-
-/**
- * Check if the model is a Gemini 3 Flash model
- * Matches: gemini-3-flash, gemini-3-flash-preview, gemini-3-flash-preview-09-2025, gemini-flash-latest (alias)
- * Excludes: gemini-3-flash-image-preview, 3.x flash versions
- * @param model - The model to check
- * @returns true if the model is a Gemini 3 Flash model
- */
-export const isGemini3FlashModel = (model: Model | undefined | null): boolean => {
-  if (!model) {
-    return false
-  }
-  const modelId = getLowerBaseModelName(model.id)
-  // Check for gemini-flash-latest alias (currently points to gemini-3-flash, may change in future)
-  if (modelId === 'gemini-flash-latest') {
-    return true
-  }
-  // Check for gemini-3-flash with optional suffixes, excluding image variants
-  return /gemini-3-flash(?!-image)(?:-[\w-]+)*$/i.test(modelId)
-}
-
-/**
- * Check if the model is a Gemini 3.1 Flash Lite model
- * Matches: gemini-3.1-flash-lite-preview, gemini-3.1-flash-lite-preview-06-2025
- * @param model - The model to check
- * @returns true if the model is a Gemini 3.1 Flash Lite model
- */
-export const isGemini31FlashLiteModel = (model: Model | undefined | null): boolean => {
-  if (!model) {
-    return false
-  }
-  const modelId = getLowerBaseModelName(model.id)
-  return /gemini-3\.1-flash-lite(?:-[\w-]+)*$/i.test(modelId)
-}
-
-/**
- * Check if the model is a Gemini 3 Pro model
- * Matches: gemini-3-pro, gemini-3-pro-preview, gemini-3-pro-preview-09-2025, gemini-pro-latest (alias)
- * Excludes: gemini-3-pro-image-preview, 3.x pro versions
- * @param model - The model to check
- * @returns true if the model is a Gemini 3 Pro model
- */
-export const isGemini3ProModel = (model: Model | undefined | null): boolean => {
-  if (!model) {
-    return false
-  }
-  const modelId = getLowerBaseModelName(model.id)
-
-  // Check for gemini-3-pro with optional suffixes, excluding image variants
-  return /gemini-3-pro(?!-image)(?:-[\w-]+)*$/i.test(modelId)
-}
-
-/**
- * Check if the model is a Gemini 3.1 Pro model
- * Matches: gemini-3.1-pro, gemini-3.1-pro-preview, gemini-3.1-pro-preview-09-2025, gemini-3.1-pro-latest (alias)
- * Excludes: gemini-3.1-pro-image-preview
- * @param model - The model to check
- * @returns
- */
-export const isGemini31ProModel = (model: Model | undefined | null): boolean => {
-  if (!model) {
-    return false
-  }
-  const modelId = getLowerBaseModelName(model.id)
-  // Check for gemini-pro-latest alias (currently points to gemini-3.1-pro, may change in future)
-  if (modelId === 'gemini-pro-latest') {
-    return true
-  }
-  // Check for gemini-3.1-pro with optional suffixes, excluding image variants
-  return /gemini-3.1-pro(?!-image)(?:-[\w-]+)*$/i.test(modelId)
-}
-
-/**
- * Check if the model is Claude Opus 4.6
- * Supports various formats including:
- * - Direct API: claude-opus-4-6
- * - AWS Bedrock: anthropic.claude-opus-4-6-v1
- * - GCP Vertex AI: claude-opus-4-6
- * @param model - The model to check
- * @returns true if the model is Claude 4.6 series model
- */
-export function isClaude46SeriesModel(model: Model | undefined | null): boolean {
-  if (!model) {
-    return false
-  }
-  const modelId = getLowerBaseModelName(model.id, '/')
-  // Supports various formats:
-  // - Direct API: claude-opus-4-6, claude-opus-4.6
-  // - AWS Bedrock: anthropic.claude-opus-4-6-v1
-  // - GCP Vertex AI: claude-opus-4-6
-  const regex = /(?:anthropic\.)?claude-(?:opus|sonnet)-4[.-]6(?:[@\-:][\w\-:]+)?$/i
-  return regex.test(modelId)
 }

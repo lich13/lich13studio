@@ -1,7 +1,7 @@
 import { loggerService } from '@logger'
 import { useCodeStyle } from '@renderer/context/CodeStyleProvider'
 import { useCodeHighlight } from '@renderer/hooks/useCodeHighlight'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { getReactStyleFromToken } from '@renderer/utils/shiki'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import debounce from 'lodash/debounce'
@@ -92,7 +92,8 @@ const CodeViewer = ({
   onRequestExpand,
   isStreaming = false
 }: CodeViewerProps) => {
-  const { codeShowLineNumbers: _lineNumbers, fontSize: _fontSize } = useSettings()
+  const _lineNumbers = useSetting('codeShowLineNumbers')
+  const _fontSize = useSetting('fontSize')
   const { activeShikiTheme, getShikiPreProperties, isShikiThemeDark } = useCodeStyle()
   const shikiThemeRef = useRef<HTMLDivElement>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
@@ -467,7 +468,8 @@ const CodeViewer = ({
 
   // Report scrollHeight when it might change
   useLayoutEffect(() => {
-    onHeightChange?.(scrollerRef.current?.scrollHeight ?? 0)
+    if (!onHeightChange) return
+    onHeightChange(scrollerRef.current?.scrollHeight ?? 0)
   }, [rawLines.length, onHeightChange])
 
   return (

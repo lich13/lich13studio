@@ -1,9 +1,6 @@
 export const DEFAULT_TEMPERATURE = 1.0
 export const DEFAULT_CONTEXTCOUNT = 5
 export const DEFAULT_MAX_TOKENS = 4096
-export const SYSTEM_PROMPT_THRESHOLD = 128
-export const DEFAULT_KNOWLEDGE_DOCUMENT_COUNT = 6
-export const DEFAULT_KNOWLEDGE_THRESHOLD = 0.0
 export const DEFAULT_STREAM_OPTIONS_INCLUDE_USAGE = true
 
 // Max tool calls validation constants
@@ -15,21 +12,14 @@ const userAgent = typeof navigator === 'undefined' ? '' : navigator.userAgent.to
 export const isAndroid = userAgent.includes('android')
 export const isMac = userAgent.includes('mac os') || userAgent.includes('macintosh')
 export const isWin = userAgent.includes('windows')
-export const isLinux = userAgent.includes('linux') && !isAndroid
+const isLinux = userAgent.includes('linux') && !isAndroid
 export const platform = isMac ? 'darwin' : isWin ? 'win32' : isLinux ? 'linux' : undefined
-export const isDev = import.meta.env.DEV
 export const isProd = import.meta.env.PROD
 
-export const SILICON_CLIENT_ID = 'SFaJLLq0y6CAMoyDm81aMu'
-export const PPIO_CLIENT_ID = '37d0828c96b34936a600b62c'
-export const PPIO_APP_SECRET = import.meta.env.RENDERER_VITE_PPIO_APP_SECRET || ''
-export const TOKENFLUX_HOST = 'https://tokenflux.ai'
-
 // Messages loading configuration
-export const INITIAL_MESSAGES_COUNT = 20
 export const LOAD_MORE_COUNT = 20
 
-export const DEFAULT_COLOR_PRIMARY = '#00b96b'
+const DEFAULT_COLOR_PRIMARY = '#00b96b'
 export const THEME_COLOR_PRESETS = [
   DEFAULT_COLOR_PRIMARY,
   '#FF5470', // Coral Pink

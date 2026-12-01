@@ -1,7 +1,7 @@
 import 'remark-github-blockquote-alert/alert.css'
 
 import MarkdownShadowDOMRenderer from '@renderer/components/MarkdownShadowDOMRenderer'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useSmoothStream } from '@renderer/hooks/useSmoothStream'
 import type {
   CompactMessageBlock,
@@ -32,6 +32,19 @@ import remarkDisableConstructs from './plugins/remarkDisableConstructs'
 import Table from './Table'
 
 const LazyImageViewer = lazy(() => import('@renderer/components/ImageViewer'))
+
+const MarkdownLinkComponent = (props: any) => <Link {...props} />
+const MarkdownImageComponent = (props: any) => (
+  <Suspense fallback={null}>
+    <LazyImageViewer style={{ maxWidth: 500, maxHeight: 500 }} {...props} />
+  </Suspense>
+)
+const MarkdownPreComponent = (props: any) => <pre style={{ overflow: 'visible' }} {...props} />
+const MarkdownParagraphComponent = (props: any) => {
+  const hasImage = props?.node?.children?.some((child: any) => child.tagName === 'img')
+  if (hasImage) return <div {...props} />
+  return <p {...props} />
+}
 
 const ALLOWED_ELEMENTS =
   /<(style|p|div|span|b|i|strong|em|ul|ol|li|table|tr|td|th|thead|tbody|h[1-6]|blockquote|pre|code|br|hr|svg|path|circle|rect|line|polyline|polygon|text|g|defs|title|desc|tspan|sub|sup|details|summary)/i
@@ -889,7 +902,8 @@ function advanceHeadingCounts(text: string, prev: ReadonlyMap<string, number>): 
 
 const Markdown: FC<Props> = ({ block, postProcess }) => {
   const { t } = useTranslation()
-  const { mathEngine, mathEnableSingleDollar } = useSettings()
+  const mathEngine = useSetting('mathEngine')
+  const mathEnableSingleDollar = useSetting('mathEnableSingleDollar')
   const [katexPlugin, setKatexPlugin] = useState<Pluggable | null>(() => cachedKatexPlugin)
 
   const isStreamingBlock = 'status' in block && block.status === 'streaming'
@@ -1002,6 +1016,25 @@ const Markdown: FC<Props> = ({ block, postProcess }) => {
     }
 
     if (!isStreamingBlock) {
+      const state = committedRef.current
+      if (state.blockId === block.id && state.segments.length > 0 && displayedContent.startsWith(state.rawPrefix)) {
+        const rawTail = displayedContent.slice(state.rawPrefix.length)
+        if (!UNSAFE_PREFIX_SPLIT_DOC_REGEX.test(rawTail)) {
+          const processedTail = removeSvgEmptyLines(processLatexBrackets(rawTail))
+          return {
+            segments: state.segments,
+            tailContent: processedTail,
+            tailCharOffset: state.totalProcessedChars,
+            tailLineOffset: state.totalProcessedLines,
+            tailRawCharOffset: state.rawPrefix.length,
+            tailRawLineOffset: state.totalRawLines,
+            tailHeadingCounts: state.headingCounts.size > 0 ? state.headingCounts : undefined,
+            prefixHasMath: state.hasMath,
+            prefixHasRaw: state.hasRaw,
+            prefixHasStyle: state.hasStyle
+          }
+        }
+      }
       const fullProcessed = removeSvgEmptyLines(processLatexBrackets(displayedContent))
       clearCommitted()
       return {
@@ -1151,20 +1184,12 @@ const Markdown: FC<Props> = ({ block, postProcess }) => {
 
   const baseComponents = useMemo(() => {
     return {
-      a: (props: any) => <Link {...props} />,
+      a: MarkdownLinkComponent,
       code: (props: any) => <CodeBlock {...props} blockId={block.id} />,
       table: (props: any) => <Table {...props} blockId={block.id} />,
-      img: (props: any) => (
-        <Suspense fallback={null}>
-          <LazyImageViewer style={{ maxWidth: 500, maxHeight: 500 }} {...props} />
-        </Suspense>
-      ),
-      pre: (props: any) => <pre style={{ overflow: 'visible' }} {...props} />,
-      p: (props) => {
-        const hasImage = props?.node?.children?.some((child: any) => child.tagName === 'img')
-        if (hasImage) return <div {...props} />
-        return <p {...props} />
-      },
+      img: MarkdownImageComponent,
+      pre: MarkdownPreComponent,
+      p: MarkdownParagraphComponent,
       svg: MarkdownSvgRenderer
     } as Partial<Components>
   }, [block.id])
@@ -1197,7 +1222,7 @@ const Markdown: FC<Props> = ({ block, postProcess }) => {
         />
       ))}
       <MarkdownSegment
-        key={segments.length > 0 ? 'streaming-tail' : 'primary'}
+        key="tail"
         content={tailContent}
         rehypePlugins={rehypePlugins}
         remarkPlugins={remarkPlugins}

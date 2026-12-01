@@ -18,23 +18,43 @@ export interface ImagePreviewOptions {
  * 提供统一的图像预览功能，支持多种输入类型
  */
 export class ImagePreviewService {
+  private static activeOwnedUrl: string | null = null
+
+  private static revokeOwnedUrl(url?: string | null) {
+    if (url && this.activeOwnedUrl === url) {
+      URL.revokeObjectURL(url)
+      this.activeOwnedUrl = null
+    }
+  }
+
   /**
    * 显示图像预览
    * @param input 图像输入源
    * @param options 预览选项
    */
   static async show(input: ImageInput, options: ImagePreviewOptions = {}): Promise<void> {
+    let createdObjectUrl: string | null = null
     try {
-      const imageUrl = await this.processInput(input, options)
+      const { url: imageUrl, owned } = await this.processInput(input, options)
+      if (owned) {
+        createdObjectUrl = imageUrl
+      }
 
       // 动态导入 ImageViewer 避免循环依赖
       const { default: ImageViewer } = await import('@renderer/components/ImageViewer')
 
+      if (this.activeOwnedUrl && this.activeOwnedUrl !== createdObjectUrl) {
+        URL.revokeObjectURL(this.activeOwnedUrl)
+        this.activeOwnedUrl = null
+      }
+      if (createdObjectUrl) {
+        this.activeOwnedUrl = createdObjectUrl
+      }
+
       const handleVisibilityChange = (visible: boolean) => {
         if (!visible) {
-          // 清理创建的 URL
-          if (imageUrl.startsWith('blob:')) {
-            URL.revokeObjectURL(imageUrl)
+          if (createdObjectUrl) {
+            this.revokeOwnedUrl(createdObjectUrl)
           }
           TopView.hide('image-preview')
         }
@@ -54,6 +74,12 @@ export class ImagePreviewService {
         () => handleVisibilityChange(false)
       )
     } catch (error) {
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl)
+        if (this.activeOwnedUrl === createdObjectUrl) {
+          this.activeOwnedUrl = null
+        }
+      }
       logger.error('Failed to show image preview:', error as Error)
       throw error
     }
@@ -63,24 +89,27 @@ export class ImagePreviewService {
    * 处理输入并转换为可预览的 URL
    * @param input 图像输入源
    * @param options 处理选项
-   * @returns 图像 URL
+   * @returns 图像 URL 及是否由服务自身创建
    */
-  private static async processInput(input: ImageInput, options: ImagePreviewOptions): Promise<string> {
+  private static async processInput(
+    input: ImageInput,
+    options: ImagePreviewOptions
+  ): Promise<{ url: string; owned: boolean }> {
     if (input instanceof SVGElement) {
       const blob = options.format === 'svg' ? svgToSvgBlob(input) : await svgToPngBlob(input, options.scale || 3)
-      return URL.createObjectURL(blob)
+      return { url: URL.createObjectURL(blob), owned: true }
     }
 
     if (input instanceof HTMLImageElement) {
-      return input.src
+      return { url: input.src, owned: false }
     }
 
     if (typeof input === 'string') {
-      return input
+      return { url: input, owned: false }
     }
 
     if (input instanceof Blob) {
-      return URL.createObjectURL(input)
+      return { url: URL.createObjectURL(input), owned: true }
     }
 
     throw new Error('Unsupported input type')

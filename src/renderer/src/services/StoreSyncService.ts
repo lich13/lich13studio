@@ -2,6 +2,8 @@ import { loggerService } from '@logger'
 import type { Middleware } from '@reduxjs/toolkit'
 import type { StoreSyncAction } from '@types'
 
+import { runtimeCapabilities } from './mobile/runtime'
+
 const logger = loggerService.withContext('StoreSyncService')
 
 type SyncOptions = {
@@ -56,6 +58,10 @@ export class StoreSyncService {
       // Process the action normally first
       const result = next(action)
 
+      if (runtimeCapabilities.android) {
+        return result
+      }
+
       // Check if this action came from sync or is a whitelisted action
       const syncAction = action as StoreSyncAction
       if (!syncAction.meta?.fromSync && this.shouldSyncAction(syncAction.type)) {
@@ -91,7 +97,7 @@ export class StoreSyncService {
    * Sets up IPC listener and registers cleanup on window close
    */
   public subscribe(): void {
-    if (this.broadcastSyncRemover || !window.api?.storeSync) {
+    if (runtimeCapabilities.android || this.broadcastSyncRemover || !window.api?.storeSync) {
       return
     }
 

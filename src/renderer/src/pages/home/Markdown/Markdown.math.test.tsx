@@ -14,7 +14,8 @@ const mockSettings = {
 }
 
 vi.mock('@renderer/hooks/useSettings', () => ({
-  useSettings: () => mockSettings
+  useSettings: () => mockSettings,
+  useSetting: (key: keyof typeof mockSettings) => mockSettings[key]
 }))
 
 vi.mock('react-i18next', () => ({

@@ -57,35 +57,52 @@ export const useDebouncedRender = (
 
   const containerRef = useRef<HTMLDivElement>(null)
   const debouncedFunctionRef = useRef<ReturnType<typeof debounce> | null>(null)
+  const renderGenerationRef = useRef(0)
+  const mountedRef = useRef(true)
   const [error, setError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
 
-  // 包装渲染函数，添加容器检查和错误处理
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      renderGenerationRef.current += 1
+    }
+  }, [])
+
+  // 包装渲染函数，添加容器检查、代次防竞态与错误处理
   const wrappedRenderFunction = useCallback(
     async (content: string): Promise<void> => {
       // 检查渲染前条件
       if ((shouldRender && !shouldRender()) || !content) {
+        if (mountedRef.current) setIsLoading(false)
         return
       }
 
       if (!containerRef.current) {
         logger.warn('Container element not available')
-        throw new Error('Container element not available')
+        if (mountedRef.current) setIsLoading(false)
+        return
       }
 
+      const generation = ++renderGenerationRef.current
       try {
         setIsLoading(true)
 
         await renderFunction(content, containerRef.current)
 
+        if (!mountedRef.current || generation !== renderGenerationRef.current) return
         // 渲染成功，确保清除错误状态
         setError(null)
       } catch (error) {
+        if (!mountedRef.current || generation !== renderGenerationRef.current) return
         const errorMessage = error instanceof Error ? error.message : 'Unknown rendering error'
         logger.error(errorMessage)
         setError(errorMessage)
       } finally {
-        setIsLoading(false)
+        if (mountedRef.current && generation === renderGenerationRef.current) {
+          setIsLoading(false)
+        }
       }
     },
     [renderFunction, shouldRender]

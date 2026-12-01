@@ -16,6 +16,8 @@ import {
   deleteSingleMessageThunk,
   evictInactiveTopicsFromRedux,
   loadTopicMessagesThunk,
+  regenerateAssistantResponseThunk,
+  resendMessageThunk,
   sendMessage,
   shouldMarkTopicFulfilled
 } from '@renderer/store/thunk/messageThunk'
@@ -765,6 +767,491 @@ describe('message thunk topic fulfilled state & streaming block flush invariants
     } finally {
       appendSpy.mockRestore()
       updateMsgSpy.mockRestore()
+      apiServiceMocks.transformMessagesAndFetch.mockReset()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('runs concurrent multi-model @mention streams, allows deleting one sibling mid-stream, and deduplicates resend models by provider:id', async () => {
+    vi.stubGlobal('window', {
+      api: { notification: { onClick: vi.fn(), send: vi.fn() } },
+      keyv: { remove: vi.fn() }
+    })
+    vi.stubGlobal('document', { hasFocus: () => true })
+    const dbModule = await import('@renderer/databases')
+    const { ChunkType } = await import('@renderer/types/chunk')
+    const { waitForTopicQueue } = await import('@renderer/utils/queue')
+
+    const topicId = 'topic-multi-model'
+    const modelA = { id: 'model-a', provider: 'prov-1', name: 'Model A', group: 'G' } as any
+    const modelB = { id: 'model-b', provider: 'prov-2', name: 'Model B', group: 'G' } as any
+
+    const appendSpy = vi.spyOn(dbService, 'appendMessage').mockResolvedValue(undefined)
+    const updateMsgAndBlocksSpy = vi.spyOn(dbService, 'updateMessageAndBlocks').mockResolvedValue(true)
+    const updateSingleBlockSpy = vi.spyOn(dbService, 'updateSingleBlock').mockResolvedValue(undefined)
+    const delMsgSpy = vi.spyOn(dbService, 'deleteMessage').mockResolvedValue(undefined)
+    const updateBlocksSpy = vi.spyOn(dbService, 'updateBlocks').mockResolvedValue(undefined)
+    const topicGetSpy = vi.spyOn(dbModule.default.topics, 'get').mockResolvedValue({ id: topicId, messages: [] } as any)
+    const topicUpdateSpy = vi.spyOn(dbModule.default.topics, 'update').mockResolvedValue(1 as any)
+    const txSpy = vi.spyOn(dbModule.default, 'transaction').mockImplementation((async (...args: any[]) => {
+      const callback = args.at(-1)
+      if (typeof callback === 'function') return await callback()
+      return undefined
+    }) as any)
+    const blocksWhereSpy = vi.spyOn(dbModule.default.message_blocks, 'where').mockReturnValue({
+      anyOf: () => ({ toArray: async () => [] })
+    } as any)
+    const blocksBulkDeleteSpy = vi.spyOn(dbModule.default.message_blocks, 'bulkDelete').mockResolvedValue(undefined)
+
+    let messagesState = messagesReducer(undefined, newMessagesActions.setCurrentTopicId(topicId))
+    let messageBlocksState = messageBlocksReducer(undefined, { type: '@@INIT' })
+    const getState = () => ({ messages: messagesState, messageBlocks: messageBlocksState }) as any
+    const dispatch = vi.fn((action: any) => {
+      if (typeof action === 'function') return action(dispatch, getState)
+      if (typeof action?.type === 'string') {
+        if (action.type.startsWith('newMessages/')) messagesState = messagesReducer(messagesState, action)
+        if (action.type.startsWith('messageBlocks/'))
+          messageBlocksState = messageBlocksReducer(messageBlocksState, action)
+      }
+      return action
+    })
+
+    const gates = new Map<string, { resolve: () => void; entered: Promise<void>; signal: AbortSignal }>()
+    let startedCount = 0
+    let bothStarted!: () => void
+    const bothStartedPromise = new Promise<void>((resolve) => {
+      bothStarted = resolve
+    })
+
+    apiServiceMocks.transformMessagesAndFetch.mockImplementation(async (params: any, onChunk: any) => {
+      const msgId: string = params.assistantMsgId
+      const modelId: string = params.assistant?.model?.id
+      const signal: AbortSignal = params.options.signal
+      let resolveGate!: () => void
+      const gatePromise = new Promise<void>((resolve) => {
+        resolveGate = resolve
+      })
+      gates.set(msgId, { resolve: resolveGate, entered: Promise.resolve(), signal })
+      startedCount += 1
+      if (startedCount === 2) bothStarted()
+
+      await onChunk({ type: ChunkType.TEXT_START })
+      await onChunk({ type: ChunkType.TEXT_DELTA, text: `reply-from-${modelId}` })
+      await gatePromise
+      if (!signal.aborted) {
+        await onChunk({ type: ChunkType.TEXT_COMPLETE, text: `reply-from-${modelId}` })
+        await onChunk({
+          type: ChunkType.BLOCK_COMPLETE,
+          response: {
+            text: `reply-from-${modelId}`,
+            usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 }
+          }
+        })
+        await onChunk({
+          type: ChunkType.LLM_RESPONSE_COMPLETE,
+          response: {
+            text: `reply-from-${modelId}`,
+            usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 }
+          }
+        })
+      }
+    })
+
+    const userMsg = {
+      id: 'user-multi-1',
+      role: 'user',
+      assistantId: 'ast-1',
+      topicId,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'success',
+      blocks: ['blk-user-multi-1'],
+      mentions: [modelA, modelB]
+    } as any
+    const userBlock = {
+      id: 'blk-user-multi-1',
+      messageId: 'user-multi-1',
+      type: MessageBlockType.MAIN_TEXT,
+      content: 'compare two models',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: MessageBlockStatus.SUCCESS
+    } as any
+    const assistant = {
+      id: 'ast-1',
+      name: 'Assistant',
+      prompt: '',
+      model: modelA,
+      topics: [{ id: topicId, assistantId: 'ast-1', name: 'Topic', createdAt: '', updatedAt: '', messages: [] }],
+      type: 'assistant'
+    } as any
+
+    const withTimeout = async <T>(label: string, promise: Promise<T>, ms = 1500): Promise<T> =>
+      await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`Timed out at: ${label}`)), ms))
+      ])
+
+    try {
+      // 1. Both @mention models run concurrently (neither silently dropped)
+      await withTimeout('sendMessage', sendMessage(userMsg, [userBlock], assistant, topicId)(dispatch as any, getState))
+      await withTimeout('bothStartedPromise', bothStartedPromise)
+      expect(apiServiceMocks.transformMessagesAndFetch).toHaveBeenCalledTimes(2)
+
+      const assistantIds = (messagesState.messageIdsByTopic[topicId] || []).filter((id) => id !== 'user-multi-1')
+      expect(assistantIds).toHaveLength(2)
+      const [firstAstId, secondAstId] = assistantIds
+
+      // 2. Delete ONLY first sibling mid-stream -> first is aborted, second stays un-aborted and finishes cleanly
+      await withTimeout(
+        'deleteSingleMessageThunk',
+        deleteSingleMessageThunk(topicId, firstAstId)(dispatch as any, getState)
+      )
+      expect(gates.get(firstAstId)?.signal.aborted).toBe(true)
+      expect(gates.get(secondAstId)?.signal.aborted).toBe(false)
+      expect(messagesState.loadingByTopic[topicId]).toBe(true)
+
+      gates.get(firstAstId)?.resolve()
+      gates.get(secondAstId)?.resolve()
+      await withTimeout('waitForTopicQueue#1', waitForTopicQueue(topicId))
+
+      expect(messagesState.entities[firstAstId]).toBeUndefined()
+      expect(messagesState.entities[secondAstId]?.status).toBe(AssistantMessageStatus.SUCCESS)
+      expect(messagesState.loadingByTopic[topicId]).toBe(false)
+
+      // 3. Resend with cloned mention objects (different object identity, same provider:id) -> only missing modelA is created, modelB is NOT duplicated
+      apiServiceMocks.transformMessagesAndFetch.mockReset()
+      apiServiceMocks.transformMessagesAndFetch.mockResolvedValue(undefined)
+      const userMsgWithClonedMentions = {
+        ...userMsg,
+        mentions: [{ ...modelA }, { ...modelB }]
+      }
+      await withTimeout(
+        'resendMessageThunk',
+        resendMessageThunk(topicId, userMsgWithClonedMentions, assistant)(dispatch as any, getState)
+      )
+      await withTimeout('waitForTopicQueue#2', waitForTopicQueue(topicId))
+
+      const afterResendAssistantMsgs = (messagesState.messageIdsByTopic[topicId] || [])
+        .map((id) => messagesState.entities[id])
+        .filter((m) => m?.role === 'assistant')
+      expect(afterResendAssistantMsgs.map((m) => `${m?.model?.provider}:${m?.model?.id}`).sort()).toEqual([
+        'prov-1:model-a',
+        'prov-2:model-b'
+      ])
+    } finally {
+      appendSpy.mockRestore()
+      updateMsgAndBlocksSpy.mockRestore()
+      updateSingleBlockSpy.mockRestore()
+      delMsgSpy.mockRestore()
+      updateBlocksSpy.mockRestore()
+      topicGetSpy.mockRestore()
+      topicUpdateSpy.mockRestore()
+      txSpy.mockRestore()
+      blocksWhereSpy.mockRestore()
+      blocksBulkDeleteSpy.mockRestore()
+      apiServiceMocks.transformMessagesAndFetch.mockReset()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('prevents a stale cancelled stream finally block from pausing or overwriting blocks of a regenerated attempt on the same assistantMsgId', async () => {
+    vi.stubGlobal('window', {
+      api: { notification: { onClick: vi.fn(), send: vi.fn() } },
+      keyv: { remove: vi.fn() },
+      toast: { error: vi.fn() }
+    })
+    vi.stubGlobal('document', { hasFocus: () => true })
+    const dbModule = await import('@renderer/databases')
+    const { abortMessageStream } = await import('@renderer/services/StreamRegistry')
+    const { ChunkType } = await import('@renderer/types/chunk')
+    const { waitForTopicQueue } = await import('@renderer/utils/queue')
+
+    const topicId = 'topic-cancel-regen-race'
+    const appendSpy = vi.spyOn(dbService, 'appendMessage').mockResolvedValue(undefined)
+    const updateMsgSpy = vi.spyOn(dbService, 'updateMessage').mockResolvedValue(undefined)
+    const updateMsgAndBlocksSpy = vi.spyOn(dbService, 'updateMessageAndBlocks').mockResolvedValue(true)
+    const updateSingleBlockSpy = vi.spyOn(dbService, 'updateSingleBlock').mockResolvedValue(undefined)
+    const updateBlocksSpy = vi.spyOn(dbService, 'updateBlocks').mockResolvedValue(undefined)
+    const topicGetSpy = vi.spyOn(dbModule.default.topics, 'get').mockResolvedValue({ id: topicId, messages: [] } as any)
+    const topicUpdateSpy = vi.spyOn(dbModule.default.topics, 'update').mockResolvedValue(1 as any)
+    const txSpy = vi.spyOn(dbModule.default, 'transaction').mockImplementation((async (...args: any[]) => {
+      const callback = args.at(-1)
+      if (typeof callback === 'function') return await callback()
+      return undefined
+    }) as any)
+    const blocksWhereSpy = vi.spyOn(dbModule.default.message_blocks, 'where').mockReturnValue({
+      anyOf: () => ({ toArray: async () => [] })
+    } as any)
+    const blocksBulkDeleteSpy = vi.spyOn(dbModule.default.message_blocks, 'bulkDelete').mockResolvedValue(undefined)
+
+    let releaseFirstAttempt!: () => void
+    let firstAttemptStarted!: () => void
+    const firstAttemptStartedPromise = new Promise<void>((resolve) => {
+      firstAttemptStarted = resolve
+    })
+    const firstAttemptGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve
+    })
+
+    let releaseSecondAttempt!: () => void
+    let secondAttemptStreaming!: () => void
+    const secondAttemptStreamingPromise = new Promise<void>((resolve) => {
+      secondAttemptStreaming = resolve
+    })
+    const secondAttemptGate = new Promise<void>((resolve) => {
+      releaseSecondAttempt = resolve
+    })
+
+    let callIndex = 0
+    apiServiceMocks.transformMessagesAndFetch.mockImplementation(async (_params: any, onChunk: any) => {
+      callIndex += 1
+      if (callIndex === 1) {
+        await onChunk({ type: ChunkType.LLM_RESPONSE_CREATED })
+        await onChunk({ type: ChunkType.TEXT_START })
+        await onChunk({ type: ChunkType.TEXT_DELTA, text: 'stale-attempt-text' })
+        firstAttemptStarted()
+        await firstAttemptGate
+        return
+      }
+
+      // Regenerated attempt on the SAME assistantMsgId creates a live streaming text block + invoking tool block
+      await onChunk({ type: ChunkType.LLM_RESPONSE_CREATED })
+      await onChunk({ type: ChunkType.TEXT_START })
+      await onChunk({ type: ChunkType.TEXT_DELTA, text: 'fresh-regenerated-text' })
+      await onChunk({
+        type: ChunkType.TOOL_STREAMING,
+        responses: [
+          {
+            id: 'regen-tool-1',
+            toolUseId: 'regen-tool-1',
+            tool: { id: 'search', name: 'search', type: 'builtin' },
+            arguments: { q: 'fresh' },
+            status: 'invoking'
+          }
+        ]
+      })
+      secondAttemptStreaming()
+      await secondAttemptGate
+      await onChunk({ type: ChunkType.TEXT_COMPLETE, text: 'fresh-regenerated-text' })
+      await onChunk({
+        type: ChunkType.BLOCK_COMPLETE,
+        response: {
+          text: 'fresh-regenerated-text',
+          usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 }
+        }
+      })
+      await onChunk({
+        type: ChunkType.LLM_RESPONSE_COMPLETE,
+        response: {
+          text: 'fresh-regenerated-text',
+          usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 }
+        }
+      })
+    })
+
+    let messagesState = messagesReducer(undefined, newMessagesActions.setCurrentTopicId(topicId))
+    let messageBlocksState = messageBlocksReducer(undefined, { type: '@@INIT' })
+    const getState = () => ({ messages: messagesState, messageBlocks: messageBlocksState }) as any
+    const dispatch = vi.fn((action: any) => {
+      if (typeof action === 'function') return action(dispatch, getState)
+      if (typeof action?.type === 'string') {
+        if (action.type.startsWith('newMessages/')) messagesState = messagesReducer(messagesState, action)
+        if (action.type.startsWith('messageBlocks/'))
+          messageBlocksState = messageBlocksReducer(messageBlocksState, action)
+      }
+      return action
+    })
+
+    const userMsg = {
+      id: 'user-regen-race',
+      role: 'user',
+      assistantId: 'ast-1',
+      topicId,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'success',
+      blocks: ['blk-user-regen-race']
+    } as any
+    const userBlock = {
+      id: 'blk-user-regen-race',
+      messageId: 'user-regen-race',
+      type: MessageBlockType.MAIN_TEXT,
+      content: 'question',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: MessageBlockStatus.SUCCESS
+    } as any
+    const assistant = {
+      id: 'ast-1',
+      name: 'Assistant',
+      prompt: '',
+      model: { id: 'model-a', provider: 'prov-1', name: 'Model A', group: 'G' },
+      topics: [{ id: topicId, assistantId: 'ast-1', name: 'Topic', createdAt: '', updatedAt: '', messages: [] }],
+      type: 'assistant'
+    } as any
+
+    try {
+      await sendMessage(userMsg, [userBlock], assistant, topicId)(dispatch as any, getState)
+      await firstAttemptStartedPromise
+
+      const assistantMsgId = (messagesState.messageIdsByTopic[topicId] || []).find((id) => id !== userMsg.id)!
+      expect(assistantMsgId).toBeTruthy()
+
+      // Cancel attempt #1 (frees assistantMsgId in StreamRegistry, while attempt #1 has NOT yet reached finally)
+      expect(abortMessageStream(assistantMsgId)).toBe(true)
+
+      // Immediately regenerate the SAME assistantMsgId before attempt #1 unwinds
+      await regenerateAssistantResponseThunk(
+        topicId,
+        messagesState.entities[assistantMsgId],
+        assistant
+      )(dispatch as any, getState)
+      await secondAttemptStreamingPromise
+
+      const regenBlocksBefore = (messagesState.entities[assistantMsgId]?.blocks || [])
+        .map((id) => messageBlocksState.entities[id])
+        .filter(Boolean)
+      const regenToolBlockBefore = regenBlocksBefore.find((b) => b?.type === MessageBlockType.TOOL) as any
+      expect(regenToolBlockBefore).toBeDefined()
+      expect(regenToolBlockBefore.metadata?.rawMcpToolResponse?.status).toBe('invoking')
+
+      // Now let stale attempt #1 unwind through its finally block while attempt #2 is actively streaming!
+      updateBlocksSpy.mockClear()
+      releaseFirstAttempt()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      // Stale attempt #1's finally MUST NOT pause or cancel attempt #2's live blocks or overwrite DB
+      const regenBlocksAfterStaleFinally = (messagesState.entities[assistantMsgId]?.blocks || [])
+        .map((id) => messageBlocksState.entities[id])
+        .filter(Boolean)
+      const regenToolBlockAfter = regenBlocksAfterStaleFinally.find((b) => b?.id === regenToolBlockBefore.id) as any
+      expect(regenToolBlockAfter.status).not.toBe(MessageBlockStatus.PAUSED)
+      expect(regenToolBlockAfter.metadata?.rawMcpToolResponse?.status).toBe('invoking')
+      expect(updateBlocksSpy).not.toHaveBeenCalled()
+
+      // Finish attempt #2 cleanly
+      releaseSecondAttempt()
+      await waitForTopicQueue(topicId)
+      expect(messagesState.entities[assistantMsgId]?.status).toBe(AssistantMessageStatus.SUCCESS)
+
+      // Sanity check: a normal non-regenerated cancel DOES still pause & persist its own invoking tool block
+      callIndex = 0
+      let releaseCancelOnly!: () => void
+      let cancelOnlyReady!: () => void
+      const cancelOnlyReadyPromise = new Promise<void>((resolve) => {
+        cancelOnlyReady = resolve
+      })
+      const cancelOnlyGate = new Promise<void>((resolve) => {
+        releaseCancelOnly = resolve
+      })
+      apiServiceMocks.transformMessagesAndFetch.mockImplementationOnce(async (_params: any, onChunk: any) => {
+        await onChunk({ type: ChunkType.LLM_RESPONSE_CREATED })
+        await onChunk({
+          type: ChunkType.TOOL_STREAMING,
+          responses: [
+            {
+              id: 'stop-only-tool',
+              toolUseId: 'stop-only-tool',
+              tool: { id: 'search', name: 'search', type: 'builtin' },
+              arguments: { q: 'stop' },
+              status: 'invoking'
+            }
+          ]
+        })
+        cancelOnlyReady()
+        await cancelOnlyGate
+      })
+
+      updateBlocksSpy.mockClear()
+      await regenerateAssistantResponseThunk(
+        topicId,
+        messagesState.entities[assistantMsgId],
+        assistant
+      )(dispatch as any, getState)
+      await cancelOnlyReadyPromise
+      expect(abortMessageStream(assistantMsgId)).toBe(true)
+      releaseCancelOnly()
+      await waitForTopicQueue(topicId)
+
+      const stoppedToolBlock = (messagesState.entities[assistantMsgId]?.blocks || [])
+        .map((id) => messageBlocksState.entities[id])
+        .find((b) => b?.type === MessageBlockType.TOOL) as any
+      expect(stoppedToolBlock).toBeDefined()
+      expect(stoppedToolBlock.status).toBe(MessageBlockStatus.PAUSED)
+      expect(stoppedToolBlock.metadata?.rawMcpToolResponse?.status).toBe('cancelled')
+      expect(updateBlocksSpy).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: stoppedToolBlock.id,
+            status: MessageBlockStatus.PAUSED
+          })
+        ])
+      )
+
+      // Deleting a streaming message invalidates its stream so finally never resurrects blocks via updateBlocks during pending Dexie delete
+      let releaseDeleteStream!: () => void
+      let deleteStreamReady!: () => void
+      const deleteStreamReadyPromise = new Promise<void>((resolve) => {
+        deleteStreamReady = resolve
+      })
+      const deleteStreamGate = new Promise<void>((resolve) => {
+        releaseDeleteStream = resolve
+      })
+      let releaseDeleteDb!: () => void
+      const deleteDbGate = new Promise<void>((resolve) => {
+        releaseDeleteDb = resolve
+      })
+      const delMsgSpy = vi.spyOn(dbService, 'deleteMessage').mockImplementationOnce(async () => {
+        await deleteDbGate
+      })
+      apiServiceMocks.transformMessagesAndFetch.mockImplementationOnce(async (_params: any, onChunk: any) => {
+        await onChunk({ type: ChunkType.LLM_RESPONSE_CREATED })
+        await onChunk({
+          type: ChunkType.TOOL_STREAMING,
+          responses: [
+            {
+              id: 'delete-race-tool',
+              toolUseId: 'delete-race-tool',
+              tool: { id: 'search', name: 'search', type: 'builtin' },
+              arguments: { q: 'del' },
+              status: 'invoking'
+            }
+          ]
+        })
+        deleteStreamReady()
+        await deleteStreamGate
+      })
+
+      try {
+        updateBlocksSpy.mockClear()
+        await regenerateAssistantResponseThunk(
+          topicId,
+          messagesState.entities[assistantMsgId],
+          assistant
+        )(dispatch as any, getState)
+        await deleteStreamReadyPromise
+
+        const deletePromise = deleteSingleMessageThunk(topicId, assistantMsgId)(dispatch as any, getState)
+        // Release the aborted stream while dbService.deleteMessage is still awaiting (message is still in Redux)
+        releaseDeleteStream()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(updateBlocksSpy).not.toHaveBeenCalled()
+
+        releaseDeleteDb()
+        await deletePromise
+        await waitForTopicQueue(topicId)
+        expect(messagesState.entities[assistantMsgId]).toBeUndefined()
+      } finally {
+        delMsgSpy.mockRestore()
+      }
+    } finally {
+      appendSpy.mockRestore()
+      updateMsgSpy.mockRestore()
+      updateMsgAndBlocksSpy.mockRestore()
+      updateSingleBlockSpy.mockRestore()
+      updateBlocksSpy.mockRestore()
+      topicGetSpy.mockRestore()
+      topicUpdateSpy.mockRestore()
+      txSpy.mockRestore()
+      blocksWhereSpy.mockRestore()
+      blocksBulkDeleteSpy.mockRestore()
       apiServiceMocks.transformMessagesAndFetch.mockReset()
       vi.unstubAllGlobals()
     }

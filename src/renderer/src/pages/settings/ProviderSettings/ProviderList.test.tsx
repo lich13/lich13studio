@@ -211,4 +211,33 @@ describe('ProviderList', () => {
     expect(container.querySelector('.mobile-detail-header')).toBeNull()
     expect(container.textContent).toContain('settings.provider.import_link')
   })
+
+  it('delegates Android detail header to onMobileHeaderChange instead of stacking duplicate headers', async () => {
+    mocks.android = true
+    let latestHeader: { title: string; onBack: () => void } | null = null
+    const onMobileHeaderChange = vi.fn((header: { title: string; onBack: () => void } | null) => {
+      latestHeader = header
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/settings/provider?id=claude-2']}>
+          <ProviderList onMobileHeaderChange={onMobileHeaderChange} />
+        </MemoryRouter>
+      )
+    })
+
+    // Provider detail is active, parent header received title & back handler, and no duplicate header is rendered.
+    expect(container.querySelector('[data-testid="provider-setting"]')?.textContent).toBe('claude-2')
+    expect(container.querySelector('.mobile-detail-header')).toBeNull()
+    expect(latestHeader).not.toBeNull()
+    expect(latestHeader!.title).toBe('Claude Imported')
+
+    // Invoking parent header back unwinds to provider list and clears delegated header.
+    await act(async () => {
+      latestHeader!.onBack()
+    })
+    expect(container.querySelector('[data-testid="provider-setting"]')).toBeNull()
+    expect(latestHeader).toBeNull()
+  })
 })

@@ -52,11 +52,6 @@ export interface StreamProcessorCallbacks {
   onError?: (error: any) => MaybePromise
   // Called when the entire stream processing is signaled as complete (success or failure)
   onComplete?: (status: AssistantMessageStatus, response?: Response) => MaybePromise
-  onVideoSearched?: (video?: { type: 'url' | 'path'; content: string }, metadata?: Record<string, any>) => MaybePromise
-  // Called when a block is created
-  onBlockCreated?: () => MaybePromise
-  // Called when raw data is received (e.g., session_id updates from Agent SDK)
-  onRawData?: (content: unknown, metadata?: Record<string, any>) => MaybePromise
 }
 
 export type StreamProcessor = (chunk: Chunk) => Promise<void>
@@ -75,6 +70,8 @@ export function createStreamProcessor(
   let llmResponseCompleted = false
 
   const handleError = async (error: any) => {
+    if (errored) return
+    errored = true
     logger.error('Error processing stream chunk:', error as Error)
     try {
       await callbacks.onError?.(error)
@@ -167,18 +164,9 @@ export function createStreamProcessor(
             logger.error('Error in stream error callback:', callbackError as Error)
           }
           break
-        case ChunkType.VIDEO_SEARCHED:
-          await callbacks.onVideoSearched?.(data.video, data.metadata)
-          break
-        case ChunkType.BLOCK_CREATED:
-          await callbacks.onBlockCreated?.()
-          break
-        case ChunkType.RAW:
-          await callbacks.onRawData?.(data.content, data.metadata)
-          break
         default:
           // Handle unknown chunk types or log an error
-          logger.warn(`Unknown chunk type: ${data.type}`)
+          logger.warn(`Unknown chunk type: ${(data as { type?: string }).type}`)
       }
     } catch (error) {
       await handleError(error)

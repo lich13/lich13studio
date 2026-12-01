@@ -1,6 +1,5 @@
 import EmojiIcon from '@renderer/components/EmojiIcon'
 import HorizontalScrollContainer from '@renderer/components/HorizontalScrollContainer'
-import AssistantSettingsPopup from '@renderer/pages/settings/AssistantSettings'
 import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { Assistant } from '@renderer/types'
 import { getLeadingEmoji } from '@renderer/utils'
@@ -32,7 +31,10 @@ const TopicContent = ({ assistant }: TopicContentProps) => {
           {/* Assistant Label */}
           <div
             className="assistant-settings-trigger flex h-full shrink-0 cursor-pointer items-center gap-1.5"
-            onClick={() => AssistantSettingsPopup.show({ assistant })}>
+            onClick={async () => {
+              const { default: AssistantSettingsPopup } = await import('@renderer/pages/settings/AssistantSettings')
+              await AssistantSettingsPopup.show({ assistant })
+            }}>
             <EmojiIcon emoji={assistant.emoji || getLeadingEmoji(assistantName)} size={24} />
             <span className="max-w-24 truncate text-xs xl:max-w-40" title={assistantName}>
               {assistantName}

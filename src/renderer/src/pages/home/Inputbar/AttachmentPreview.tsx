@@ -36,6 +36,7 @@ export const FileNameRender: FC<{ file: FileMetadata }> = ({ file }) => {
 
   useEffect(() => {
     let cancelled = false
+    let acquired = false
 
     if (!isImage(file.ext)) {
       setImageSrc('')
@@ -44,9 +45,12 @@ export const FileNameRender: FC<{ file: FileMetadata }> = ({ file }) => {
 
     void FileManager.resolvePreviewUrl(file)
       .then((src) => {
-        if (!cancelled) {
-          setImageSrc(src)
+        if (cancelled) {
+          if (src) FileManager.releasePreviewUrl(file)
+          return
         }
+        acquired = Boolean(src)
+        setImageSrc(src)
       })
       .catch(() => {
         if (!cancelled) {
@@ -56,6 +60,9 @@ export const FileNameRender: FC<{ file: FileMetadata }> = ({ file }) => {
 
     return () => {
       cancelled = true
+      if (acquired) {
+        FileManager.releasePreviewUrl(file)
+      }
     }
   }, [file, file.ext])
 

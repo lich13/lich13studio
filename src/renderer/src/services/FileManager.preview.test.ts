@@ -159,4 +159,32 @@ describe('attachment previews', () => {
       ext: '.pdf'
     })
   })
+
+  it('uses ref-counted Blob Object URLs when binaryImage is available and revokes only on final release', async () => {
+    const createObjectUrlSpy = vi.fn(() => 'blob:mock-preview-1')
+    const revokeObjectUrlSpy = vi.fn()
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: createObjectUrlSpy,
+      revokeObjectURL: revokeObjectUrlSpy
+    })
+    ;(window.api.file as any).binaryImage = vi.fn(async () => ({
+      mime: 'image/png',
+      data: new Uint8Array([137, 80, 78, 71])
+    }))
+
+    const file = { id: 'blob-img-1', ext: '.png', path: '/app/Data/Files/blob-img-1.png' } as FileMetadata
+    const url1 = await FileManager.resolvePreviewUrl(file)
+    const url2 = await FileManager.resolvePreviewUrl(file)
+    expect(url1).toBe('blob:mock-preview-1')
+    expect(url2).toBe('blob:mock-preview-1')
+    expect((window.api.file as any).binaryImage).toHaveBeenCalledTimes(1)
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1)
+
+    FileManager.releasePreviewUrl(file)
+    expect(revokeObjectUrlSpy).not.toHaveBeenCalled()
+
+    FileManager.releasePreviewUrl(file)
+    expect(revokeObjectUrlSpy).toHaveBeenCalledWith('blob:mock-preview-1')
+  })
 })

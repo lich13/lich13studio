@@ -1,19 +1,3 @@
-/**
- * @deprecated Scheduled for removal in v2.0.0
- * --------------------------------------------------------------------------
- * ⚠️ NOTICE: V2 DATA&UI REFACTORING (by 0xfullex)
- * --------------------------------------------------------------------------
- * STOP: Feature PRs affecting this file are currently BLOCKED.
- * Only critical bug fixes are accepted during this migration phase.
- *
- * This file is being refactored to v2 standards.
- * Any non-critical changes will conflict with the ongoing work.
- *
- * 🔗 Context & Status:
- * - Contribution Hold: https://github.com/CherryHQ/cherry-studio/issues/10954
- * - v2 Refactor PR   : https://github.com/CherryHQ/cherry-studio/pull/10162
- * --------------------------------------------------------------------------
- */
 import type { PayloadAction } from '@reduxjs/toolkit'
 import { createSlice } from '@reduxjs/toolkit'
 import type { InputbarScope } from '@renderer/pages/home/Inputbar/types'
@@ -30,9 +14,7 @@ export const DEFAULT_TOOL_ORDER: ToolOrder = {
   hidden: []
 }
 
-// Default tool order per scope
-// Note: New tools not listed here will auto-show at the end.
-// Tools are filtered by visibleInScopes first, so this only controls order/visibility of available tools.
+// Default tool order per scope (TopicType.Session retained only as a constant for <216 migrateLegacy.ts)
 export const DEFAULT_TOOL_ORDER_BY_SCOPE: Record<InputbarScope, ToolOrder> = {
   [TopicType.Chat]: DEFAULT_TOOL_ORDER,
   [TopicType.Session]: {
@@ -47,13 +29,11 @@ export const DEFAULT_TOOL_ORDER_BY_SCOPE: Record<InputbarScope, ToolOrder> = {
 
 type InputToolsState = {
   toolOrder: ToolOrder
-  sessionToolOrder: ToolOrder
   isCollapsed: boolean
 }
 
 const initialState: InputToolsState = {
   toolOrder: DEFAULT_TOOL_ORDER,
-  sessionToolOrder: DEFAULT_TOOL_ORDER_BY_SCOPE[TopicType.Session],
   isCollapsed: true
 }
 
@@ -61,12 +41,8 @@ const inputToolsSlice = createSlice({
   name: 'inputTools',
   initialState,
   reducers: {
-    setToolOrder: (state, action: PayloadAction<{ scope: InputbarScope; toolOrder: ToolOrder }>) => {
-      if (action.payload.scope === TopicType.Session) {
-        state.sessionToolOrder = action.payload.toolOrder
-      } else {
-        state.toolOrder = action.payload.toolOrder
-      }
+    setToolOrder: (state, action: PayloadAction<{ scope?: InputbarScope; toolOrder: ToolOrder }>) => {
+      state.toolOrder = action.payload.toolOrder
     },
     setIsCollapsed: (state, action: PayloadAction<boolean>) => {
       state.isCollapsed = action.payload
@@ -77,8 +53,8 @@ const inputToolsSlice = createSlice({
 export const { setToolOrder, setIsCollapsed } = inputToolsSlice.actions
 
 // Selector to get tool order for a specific scope
-export const selectToolOrderForScope = (state: { inputTools: InputToolsState }, scope: InputbarScope): ToolOrder => {
-  return scope === TopicType.Session ? state.inputTools.sessionToolOrder : state.inputTools.toolOrder
+export const selectToolOrderForScope = (state: { inputTools: InputToolsState }): ToolOrder => {
+  return state.inputTools.toolOrder
 }
 
 export default inputToolsSlice.reducer

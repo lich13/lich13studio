@@ -5,10 +5,11 @@ import type {
   OnDragStartResponder,
   ResponderProvided
 } from '@hello-pangea/dnd'
-import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd'
 import { droppableReorder } from '@renderer/utils'
 import type { HTMLAttributes, Key } from 'react'
 import { useCallback } from 'react'
+
+import { useLazyDnd } from './useLazyDnd'
 
 interface Props<T> {
   list: T[]
@@ -47,6 +48,8 @@ function DraggableList<T>({
     }
   }
 
+  const dnd = useLazyDnd()
+
   const getId = useCallback(
     (item: T) => {
       if (typeof itemKey === 'function') return itemKey(item)
@@ -57,6 +60,30 @@ function DraggableList<T>({
     },
     [itemKey]
   )
+
+  if (!dnd) {
+    return (
+      <div style={style}>
+        <div {...listProps} className="draggable-list-container">
+          {list.map((item, index) => {
+            const draggableId = String(getId(item) ?? index)
+            return (
+              <div
+                key={`draggable_${draggableId}`}
+                style={{
+                  ...listStyle,
+                  marginBottom: 8
+                }}>
+                {children(item, index)}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    )
+  }
+
+  const { DragDropContext, Draggable, Droppable } = dnd
 
   return (
     <DragDropContext onDragStart={onDragStart} onDragEnd={_onDragEnd}>

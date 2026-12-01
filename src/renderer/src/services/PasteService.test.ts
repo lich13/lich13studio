@@ -317,7 +317,7 @@ describe('PasteService.handlePaste', () => {
     const { default: PasteService } = await import('./PasteService')
     const { setFiles, getFiles } = createSetFiles()
     const imageFile = new File([new Uint8Array([137, 80, 78, 71])], '', { type: 'image/png' })
-    vi.mocked(window.api.file.getPathForFile).mockReturnValue('memory://pending/file-id/')
+    vi.mocked(window.api.file.getPathForFile).mockReturnValue('memory://file-123/')
     const event = createPasteEvent({ files: [imageFile] })
 
     const handled = await PasteService.handlePaste(event, ['.png'], setFiles)
@@ -328,17 +328,19 @@ describe('PasteService.handlePaste', () => {
     expect(getFiles()).toEqual([expect.objectContaining({ ext: 'png', type: 'image' })])
   })
 
-  it('converts long pasted text to a text attachment', async () => {
+  it('converts long pasted text to a text attachment without overwriting concurrent textarea edits via setText', async () => {
     const { default: PasteService } = await import('./PasteService')
     const { setFiles, getFiles } = createSetFiles()
+    const setText = vi.fn()
     const event = createPasteEvent({ text: 'long pasted text' })
 
-    const handled = await PasteService.handlePaste(event, ['.txt'], setFiles, undefined, true, 5)
+    const handled = await PasteService.handlePaste(event, ['.txt'], setFiles, setText, true, 5, 'stale draft text')
 
     expect(handled).toBe(true)
     expect(event.preventDefault).toHaveBeenCalledTimes(1)
     expect(window.api.file.createTempFile).toHaveBeenCalledWith('pasted_text.txt')
     expect(window.api.file.write).toHaveBeenCalledWith('/tmp/pasted_text.txt', 'long pasted text')
+    expect(setText).not.toHaveBeenCalled()
     expect(getFiles()).toEqual([expect.objectContaining({ ext: 'txt', type: 'text' })])
   })
 

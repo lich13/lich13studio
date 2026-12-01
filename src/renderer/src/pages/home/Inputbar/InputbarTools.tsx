@@ -1,7 +1,8 @@
 import '@renderer/pages/home/Inputbar/tools'
 
 import type { DropResult } from '@hello-pangea/dnd'
-import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd'
+import { useLazyDnd } from '@renderer/components/DraggableList/useLazyDnd'
+import { MobileComposerToolsSheet } from '@renderer/components/mobile'
 import type { QuickPanelListItem, QuickPanelReservedSymbol } from '@renderer/components/QuickPanel'
 import { useQuickPanel } from '@renderer/components/QuickPanel'
 import { useInputbarTools } from '@renderer/pages/home/Inputbar/context/InputbarToolsProvider'
@@ -25,7 +26,7 @@ import type { Assistant, Model } from '@renderer/types'
 import type { InputBarToolType } from '@renderer/types/chat'
 import { Dropdown } from 'antd'
 import type { ItemType } from 'antd/es/menu/interface'
-import { Check } from 'lucide-react'
+import { Check, Plus } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
@@ -49,11 +50,18 @@ const DraggablePortal = ({ children, isDragging }: { children: React.ReactNode; 
   return isDragging ? createPortal(children, document.body) : children
 }
 
+const NOOP_QUICK_PANEL_API: ToolQuickPanelApi = {
+  registerRootMenu: () => () => {},
+  registerTrigger: () => () => {}
+}
+
 const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewProps) => {
   const { t } = useTranslation()
   const dispatch = useAppDispatch()
   const toolsContext = useInputbarTools()
   const quickPanelContext = useQuickPanel()
+  const dnd = useLazyDnd()
+  const toolsContainerRef = useRef<HTMLDivElement>(null)
   const quickPanelApiCacheRef = useRef(new Map<string, ToolQuickPanelApi>())
 
   const getQuickPanelApiForTool = useCallback(
@@ -74,8 +82,9 @@ const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewPro
     [toolsContext.toolsRegistry]
   )
 
-  const reduxToolOrder = useAppSelector((state) => selectToolOrderForScope(state, scope))
+  const reduxToolOrder = useAppSelector((state) => selectToolOrderForScope(state))
   const [targetTool, setTargetTool] = useState<ToolConfig | null>(null)
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
 
   // Get tools for current scope
   const availableTools = useMemo(() => {
@@ -90,11 +99,12 @@ const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewPro
   // Build render context for tools
   const buildRenderContext = useCallback(
     <S extends readonly ToolStateKey[], A extends readonly ToolActionKey[]>(
-      tool: ToolDefinition<S, A>
+      tool: ToolDefinition<S, A>,
+      decorative = false
     ): ToolRenderContext<S, A> => {
       const deps = tool.dependencies
       // 为工具提供完整的 QuickPanel API（注册 + 控制面板）
-      const quickPanel = getQuickPanelApiForTool(tool.key)
+      const quickPanel = decorative ? NOOP_QUICK_PANEL_API : getQuickPanelApiForTool(tool.key)
 
       const state = (deps?.state || ([] as unknown as S)).reduce(
         (acc, key) => {
@@ -306,10 +316,18 @@ const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewPro
       .filter((element): element is React.ReactElement => element !== null)
   }, [availableTools, buildRenderContext])
 
+  const handleActivateMobileTool = useCallback((toolKey: InputBarToolType) => {
+    const button = toolsContainerRef.current?.querySelector<HTMLElement>(
+      `[data-key="${toolKey}"] button, [data-key="${toolKey}"] [role="button"]`
+    )
+    button?.click()
+  }, [])
+
   return (
     <>
       <Dropdown menu={{ items: getMenuItems }} trigger={['contextMenu']}>
         <ToolsContainer
+          ref={toolsContainerRef}
           className="inputbar-tools"
           onContextMenu={(e) => {
             const target = e.target as HTMLElement
@@ -318,26 +336,52 @@ const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewPro
               setTargetTool(null)
             }
           }}>
-          {runtimeCapabilities.android ? (
-            <VisibleTools className="mobile-visible-tools">
-              {visibleTools.map((toolConfig) => {
-                const context = buildRenderContext(toolConfig.tool)
-                return (
-                  <ToolWrapper key={toolConfig.key} data-key={toolConfig.key}>
-                    {toolConfig.tool.render?.(context)}
-                  </ToolWrapper>
-                )
-              })}
-            </VisibleTools>
+          {runtimeCapabilities.android || !dnd ? (
+            <>
+              <VisibleTools className={runtimeCapabilities.android ? 'mobile-visible-tools' : undefined}>
+                {runtimeCapabilities.android && (
+                  <MobileMoreToolsButton
+                    type="button"
+                    aria-label={t('mobile.composerTools.title')}
+                    data-testid="mobile-composer-tools-trigger"
+                    onClick={() => setMobileToolsOpen(true)}>
+                    <Plus size={18} />
+                  </MobileMoreToolsButton>
+                )}
+                {visibleTools.map((toolConfig) => {
+                  const context = buildRenderContext(toolConfig.tool)
+                  return (
+                    <ToolWrapper
+                      key={toolConfig.key}
+                      data-key={toolConfig.key}
+                      onContextMenu={runtimeCapabilities.android ? undefined : () => setTargetTool(toolConfig)}>
+                      {toolConfig.tool.render?.(context)}
+                    </ToolWrapper>
+                  )
+                })}
+              </VisibleTools>
+              {runtimeCapabilities.android && hiddenTools.length > 0 && (
+                <HiddenAndroidTools aria-hidden="true">
+                  {hiddenTools.map((toolConfig) => {
+                    const context = buildRenderContext(toolConfig.tool)
+                    return (
+                      <div key={toolConfig.key} data-key={toolConfig.key}>
+                        {toolConfig.tool.render?.(context)}
+                      </div>
+                    )
+                  })}
+                </HiddenAndroidTools>
+              )}
+            </>
           ) : (
-            <DragDropContext onDragEnd={handleDragEnd}>
-              <Droppable droppableId="inputbar-tools-visible" direction="horizontal">
+            <dnd.DragDropContext onDragEnd={handleDragEnd}>
+              <dnd.Droppable droppableId="inputbar-tools-visible" direction="horizontal">
                 {(provided) => (
                   <VisibleTools ref={provided.innerRef} {...provided.droppableProps}>
                     {visibleTools.map((toolConfig, index) => {
                       const context = buildRenderContext(toolConfig.tool)
                       return (
-                        <Draggable key={toolConfig.key} draggableId={toolConfig.key} index={index}>
+                        <dnd.Draggable key={toolConfig.key} draggableId={toolConfig.key} index={index}>
                           {(provided, snapshot) => (
                             <DraggablePortal isDragging={snapshot.isDragging}>
                               <ToolWrapper
@@ -351,20 +395,20 @@ const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewPro
                               </ToolWrapper>
                             </DraggablePortal>
                           )}
-                        </Draggable>
+                        </dnd.Draggable>
                       )
                     })}
                     {provided.placeholder}
                   </VisibleTools>
                 )}
-              </Droppable>
-              <Droppable droppableId="inputbar-tools-hidden" direction="horizontal">
+              </dnd.Droppable>
+              <dnd.Droppable droppableId="inputbar-tools-hidden" direction="horizontal">
                 {(provided) => (
                   <HiddenTools ref={provided.innerRef} {...provided.droppableProps}>
                     {hiddenTools.map((toolConfig, index) => {
                       const context = buildRenderContext(toolConfig.tool)
                       return (
-                        <Draggable key={toolConfig.key} draggableId={toolConfig.key} index={index}>
+                        <dnd.Draggable key={toolConfig.key} draggableId={toolConfig.key} index={index}>
                           {(provided, snapshot) => (
                             <DraggablePortal isDragging={snapshot.isDragging}>
                               <ToolWrapper
@@ -381,21 +425,49 @@ const InputbarTools = ({ scope, assistant, model, session }: InputbarToolsNewPro
                               </ToolWrapper>
                             </DraggablePortal>
                           )}
-                        </Draggable>
+                        </dnd.Draggable>
                       )
                     })}
                     {provided.placeholder}
                   </HiddenTools>
                 )}
-              </Droppable>
-            </DragDropContext>
+              </dnd.Droppable>
+            </dnd.DragDropContext>
           )}
         </ToolsContainer>
       </Dropdown>
       {managerElements}
+      {runtimeCapabilities.android && mobileToolsOpen && (
+        <MobileComposerToolsSheet
+          open={mobileToolsOpen}
+          onClose={() => setMobileToolsOpen(false)}
+          tools={[...visibleTools, ...hiddenTools].map((toolConfig) => ({
+            key: toolConfig.key,
+            label: toolConfig.label,
+            visible: toolConfig.visible,
+            renderControl: toolConfig.tool.render?.(buildRenderContext(toolConfig.tool, true))
+          }))}
+          onActivate={handleActivateMobileTool}
+          onToggleVisibility={(toolKey, currentlyVisible) => toggleToolVisibility(toolKey, currentlyVisible)}
+        />
+      )}
     </>
   )
 }
+
+const MobileMoreToolsButton = styled.button`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 10px;
+  border: 0.5px solid var(--color-border);
+  background: var(--color-background-soft);
+  color: var(--color-text-2);
+  flex-shrink: 0;
+  cursor: pointer;
+`
 
 InputbarTools.displayName = 'InputbarTools'
 
@@ -428,6 +500,10 @@ const HiddenTools = styled.div`
   }
   -ms-overflow-style: none;
   scrollbar-width: none;
+`
+
+const HiddenAndroidTools = styled.div`
+  display: none;
 `
 
 const ToolWrapper = styled.div`

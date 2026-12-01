@@ -17,11 +17,11 @@ import {
   updateTopic,
   updateTopics
 } from '@renderer/store/assistants'
-import { setDefaultModel, setQuickModel, setTranslateModel } from '@renderer/store/llm'
+import { setDefaultModel, setQuickModel } from '@renderer/store/llm'
 import type { Assistant, AssistantSettings, Model, Topic } from '@renderer/types'
 import { uuid } from '@renderer/utils'
 import { assistantModelSelection, selectionModelReference } from '@shared/modelProviderSelection'
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { TopicManager } from './useTopic'
@@ -85,14 +85,16 @@ export function useAssistants() {
 
 export function useAssistant(id: string) {
   const { t } = useTranslation()
-  const logger = loggerService.withContext('useAssistant')
+  const logger = useMemo(() => loggerService.withContext('useAssistant'), [])
   const assistant = useAppSelector((state) => state.assistants.assistants.find((a) => a.id === id) as Assistant)
   const dispatch = useAppDispatch()
-  const llm = useAppSelector((state) => state.llm)
-  const model = useMemo(
-    () => selectionModelReference(assistantModelSelection(assistant ?? {}, llm), llm),
-    [assistant, llm]
-  )
+  const providers = useAppSelector((state) => state.llm.providers)
+  const defaultModel = useAppSelector((state) => state.llm.defaultModel)
+  const platformModels = useAppSelector((state) => state.llm.platformModels)
+  const model = useMemo(() => {
+    const llmSlice = { providers, defaultModel, platformModels }
+    return selectionModelReference(assistantModelSelection(assistant ?? {}, llmSlice), llmSlice)
+  }, [assistant, providers, defaultModel, platformModels])
 
   const normalizedTopics = useMemo(
     () => (Array.isArray(assistant?.topics) ? assistant.topics : []),
@@ -103,31 +105,37 @@ export function useAssistant(id: string) {
     [assistant, model, normalizedTopics]
   )
 
-  const settingsRef = useRef(assistant?.settings)
-
-  useEffect(() => {
-    settingsRef.current = assistant?.settings
-  }, [assistant?.settings])
+  const assistantId = assistant?.id
+  const normalizedTopicsRef = useRef(normalizedTopics)
+  normalizedTopicsRef.current = normalizedTopics
 
   const updateAssistantSettings = useCallback(
     (settings: Partial<AssistantSettings>) => {
-      assistant?.id && dispatch(_updateAssistantSettings({ assistantId: assistant.id, settings }))
+      assistantId && dispatch(_updateAssistantSettings({ assistantId, settings }))
     },
-    [assistant?.id, dispatch]
+    [assistantId, dispatch]
   )
 
-  return {
-    assistant: assistantWithModel,
-    model,
-    addTopic: (topic: Topic) => dispatch(addTopic({ assistantId: assistant.id, topic })),
-    removeTopic: async (topic: Topic) => {
-      await TopicManager.removeTopic(topic.id)
-      dispatch(removeTopic({ assistantId: assistant.id, topic }))
+  const addTopicCb = useCallback(
+    (topic: Topic) => {
+      if (assistantId) dispatch(addTopic({ assistantId, topic }))
     },
-    moveTopic: (topic: Topic, toAssistant: Assistant) => {
+    [assistantId, dispatch]
+  )
+
+  const removeTopicCb = useCallback(
+    async (topic: Topic) => {
+      await TopicManager.removeTopic(topic.id)
+      if (assistantId) dispatch(removeTopic({ assistantId, topic }))
+    },
+    [assistantId, dispatch]
+  )
+
+  const moveTopicCb = useCallback(
+    (topic: Topic, toAssistant: Assistant) => {
+      if (!assistantId) return
       dispatch(addTopic({ assistantId: toAssistant.id, topic: { ...topic, assistantId: toAssistant.id } }))
-      dispatch(removeTopic({ assistantId: assistant.id, topic }))
-      // update topic messages in database
+      dispatch(removeTopic({ assistantId, topic }))
       void db.topics
         .where('id')
         .equals(topic.id)
@@ -140,41 +148,73 @@ export function useAssistant(id: string) {
           }
         })
     },
-    updateTopic: (topic: Topic) => dispatch(updateTopic({ assistantId: assistant.id, topic })),
-    updateTopics: (topics: Topic[]) => dispatch(updateTopics({ assistantId: assistant.id, topics })),
-    removeAllTopics: async () => {
-      if (!assistant) return
-      const results = await Promise.allSettled(normalizedTopics.map((topic) => TopicManager.removeTopic(topic.id)))
-      let failedCount = 0
-      let firstError: unknown = null
-      results.forEach((result) => {
-        if (result.status === 'rejected') {
-          failedCount += 1
-          firstError ??= result.reason
+    [assistantId, dispatch]
+  )
+
+  const updateTopicCb = useCallback(
+    (topic: Topic) => {
+      if (assistantId) dispatch(updateTopic({ assistantId, topic }))
+    },
+    [assistantId, dispatch]
+  )
+
+  const updateTopicsCb = useCallback(
+    (topics: Topic[]) => {
+      if (assistantId) dispatch(updateTopics({ assistantId, topics }))
+    },
+    [assistantId, dispatch]
+  )
+
+  const removeAllTopicsCb = useCallback(async () => {
+    if (!assistantId) return
+    const topics = normalizedTopicsRef.current
+    const results = await Promise.allSettled(topics.map((topic) => TopicManager.removeTopic(topic.id)))
+    let failedCount = 0
+    let firstError: unknown = null
+    results.forEach((result) => {
+      if (result.status === 'rejected') {
+        failedCount += 1
+        firstError ??= result.reason
+      }
+    })
+    if (failedCount > 0) {
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          dispatch(removeTopic({ assistantId, topic: topics[index] }))
         }
       })
-      if (failedCount > 0) {
-        results.forEach((result, index) => {
-          if (result.status === 'fulfilled') {
-            dispatch(removeTopic({ assistantId: assistant.id, topic: normalizedTopics[index] }))
-          }
-        })
-        const err = firstError instanceof Error ? firstError : new Error(String(firstError ?? 'Failed to delete topic'))
-        logger.error('Failed to remove all topics', err)
-        window.toast?.error(t('common.delete_failed'))
-        throw err
-      }
-      const defaultTopic = getDefaultTopic(assistant.id)
-      dispatch(removeAllTopics({ assistantId: assistant.id, defaultTopic }))
+      const err = firstError instanceof Error ? firstError : new Error(String(firstError ?? 'Failed to delete topic'))
+      logger.error('Failed to remove all topics', err)
+      window.toast?.error(t('common.delete_failed'))
+      throw err
+    }
+    const defaultTopic = getDefaultTopic(assistantId)
+    dispatch(removeAllTopics({ assistantId, defaultTopic }))
+  }, [assistantId, dispatch, logger, t])
+
+  const setModelCb = useCallback(
+    (nextModel: Model) => {
+      if (assistantId) dispatch(setModel({ assistantId, model: nextModel }))
     },
-    setModel: useCallback(
-      (model: Model) => assistant && dispatch(setModel({ assistantId: assistant?.id, model })),
-      [assistant, dispatch]
-    ),
-    updateAssistant: useCallback(
-      (update: Partial<Omit<Assistant, 'id'>>) => dispatch(updateAssistant({ id, ...update })),
-      [dispatch, id]
-    ),
+    [assistantId, dispatch]
+  )
+
+  const updateAssistantCb = useCallback(
+    (update: Partial<Omit<Assistant, 'id'>>) => dispatch(updateAssistant({ id, ...update })),
+    [dispatch, id]
+  )
+
+  return {
+    assistant: assistantWithModel,
+    model,
+    addTopic: addTopicCb,
+    removeTopic: removeTopicCb,
+    moveTopic: moveTopicCb,
+    updateTopic: updateTopicCb,
+    updateTopics: updateTopicsCb,
+    removeAllTopics: removeAllTopicsCb,
+    setModel: setModelCb,
+    updateAssistant: updateAssistantCb,
     updateAssistantSettings
   }
 }
@@ -194,15 +234,14 @@ export function useDefaultAssistant() {
 }
 
 export function useDefaultModel() {
-  const { defaultModel, quickModel, translateModel } = useAppSelector((state) => state.llm)
+  const defaultModel = useAppSelector((state) => state.llm.defaultModel)
+  const quickModel = useAppSelector((state) => state.llm.quickModel)
   const dispatch = useAppDispatch()
 
   return {
     defaultModel,
     quickModel,
-    translateModel,
     setDefaultModel: (model: Model) => dispatch(setDefaultModel({ model })),
-    setQuickModel: (model: Model) => dispatch(setQuickModel({ model })),
-    setTranslateModel: (model: Model) => dispatch(setTranslateModel({ model }))
+    setQuickModel: (model: Model) => dispatch(setQuickModel({ model }))
   }
 }

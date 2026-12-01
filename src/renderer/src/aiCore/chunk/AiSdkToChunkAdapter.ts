@@ -17,7 +17,8 @@ const logger = loggerService.withContext('AiSdkToChunkAdapter')
 export class AiSdkToChunkAdapter {
   toolCallHandler: ToolCallChunkHandler
   private accumulate: boolean | undefined
-  private pendingChunkCallbacks: Promise<unknown>[] = []
+  private pendingCallbackTail: Promise<void> | null = null
+  private callbackError: unknown = null
   private responseStartTimestamp: number | null = null
   private firstTokenTimestamp: number | null = null
   private hasTextContent = false
@@ -34,15 +35,32 @@ export class AiSdkToChunkAdapter {
   private emitChunk(chunk: Chunk) {
     const result = this.onChunk(chunk)
     if (result && typeof result.then === 'function') {
-      this.pendingChunkCallbacks.push(result)
+      const safeResult = Promise.resolve(result).catch((err) => {
+        if (this.callbackError === null) {
+          this.callbackError = err
+        }
+      })
+      const next: Promise<void> = (
+        this.pendingCallbackTail ? Promise.all([this.pendingCallbackTail, safeResult]) : safeResult
+      ).then(() => {
+        if (this.pendingCallbackTail === next) {
+          this.pendingCallbackTail = null
+        }
+      })
+      this.pendingCallbackTail = next
     }
   }
 
   private async flushChunkCallbacks() {
-    while (this.pendingChunkCallbacks.length > 0) {
-      const pending = this.pendingChunkCallbacks
-      this.pendingChunkCallbacks = []
-      await Promise.all(pending)
+    while (this.pendingCallbackTail) {
+      const tail = this.pendingCallbackTail
+      this.pendingCallbackTail = null
+      await tail
+    }
+    if (this.callbackError !== null) {
+      const err = this.callbackError
+      this.callbackError = null
+      throw err
     }
   }
 
@@ -170,13 +188,6 @@ export class AiSdkToChunkAdapter {
   ) {
     logger.silly(`AI SDK chunk type: ${chunk.type}`, chunk)
     switch (chunk.type) {
-      case 'raw': {
-        this.emitChunk({
-          type: ChunkType.RAW,
-          content: chunk.rawValue
-        })
-        break
-      }
       // === 文本相关事件 ===
       case 'text-start':
         // 如果有未完成的思考内容，先生成 THINKING_COMPLETE
@@ -296,11 +307,31 @@ export class AiSdkToChunkAdapter {
 
       case 'finish': {
         this.emittedTerminalEvent = true
-        const usage = {
-          completion_tokens: chunk.totalUsage?.outputTokens || 0,
-          prompt_tokens: chunk.totalUsage?.inputTokens || 0,
-          total_tokens: chunk.totalUsage?.totalTokens || 0
-        }
+        const totalUsage = chunk.totalUsage
+        const inputTokens =
+          typeof totalUsage?.inputTokens === 'number' && Number.isFinite(totalUsage.inputTokens)
+            ? totalUsage.inputTokens
+            : undefined
+        const outputTokens =
+          typeof totalUsage?.outputTokens === 'number' && Number.isFinite(totalUsage.outputTokens)
+            ? totalUsage.outputTokens
+            : undefined
+        const totalTokens =
+          typeof totalUsage?.totalTokens === 'number' && Number.isFinite(totalUsage.totalTokens)
+            ? totalUsage.totalTokens
+            : undefined
+        const usage =
+          inputTokens !== undefined || outputTokens !== undefined || totalTokens !== undefined
+            ? {
+                ...(outputTokens !== undefined ? { completion_tokens: outputTokens } : {}),
+                ...(inputTokens !== undefined ? { prompt_tokens: inputTokens } : {}),
+                ...(totalTokens !== undefined
+                  ? { total_tokens: totalTokens }
+                  : inputTokens !== undefined && outputTokens !== undefined
+                    ? { total_tokens: inputTokens + outputTokens }
+                    : {})
+              }
+            : undefined
         const metrics = this.buildMetrics(chunk.totalUsage)
         const baseResponse = {
           text: final.responseText || final.text || '',
@@ -311,7 +342,7 @@ export class AiSdkToChunkAdapter {
           type: ChunkType.BLOCK_COMPLETE,
           response: {
             ...baseResponse,
-            usage: { ...usage },
+            usage: usage ? ({ ...usage } as any) : undefined,
             metrics: metrics ? { ...metrics } : undefined
           }
         })
@@ -320,7 +351,7 @@ export class AiSdkToChunkAdapter {
           finishReason: chunk.finishReason,
           response: {
             ...baseResponse,
-            usage: { ...usage },
+            usage: usage ? ({ ...usage } as any) : undefined,
             metrics: metrics ? { ...metrics } : undefined
           }
         })

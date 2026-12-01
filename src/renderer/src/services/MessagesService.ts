@@ -233,15 +233,18 @@ export async function getMessageTitle(message: Message, length = 30): Promise<st
   return title
 }
 
-export function checkRateLimit(assistant: Assistant): boolean {
+export function checkRateLimit(assistant: Assistant, topicId?: string): boolean {
   const provider = getAssistantProvider(assistant)
 
   if (!provider?.rateLimit) {
     return false
   }
 
-  const topicId = assistant.topics[0].id
-  const messages = selectMessagesForTopic(store.getState(), topicId)
+  const resolvedTopicId = topicId ?? assistant.topics?.[0]?.id
+  if (!resolvedTopicId) {
+    return false
+  }
+  const messages = selectMessagesForTopic(store.getState(), resolvedTopicId)
 
   if (!messages || messages.length <= 1) {
     return false

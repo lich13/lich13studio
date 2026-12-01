@@ -1,5 +1,6 @@
 import { HStack } from '@renderer/components/Layout'
 import { registerActiveHistoryBackHandler } from '@renderer/services/mobile/back'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { useAppDispatch } from '@renderer/store'
 import { newMessagesActions } from '@renderer/store/newMessage'
 import { loadTopicMessagesThunk } from '@renderer/store/thunk/messageThunk'
@@ -87,7 +88,9 @@ const HistoryPage: FC<HistoryPageProps> = ({ onClose }) => {
 
   useEffect(() => {
     const unregister = registerActiveHistoryBackHandler(goBack)
-    inputRef.current?.focus()
+    if (!runtimeCapabilities.android) {
+      inputRef.current?.focus()
+    }
     return () => {
       unregister()
       dispatch(newMessagesActions.setPreviewTopicId(null))
@@ -115,7 +118,7 @@ const HistoryPage: FC<HistoryPageProps> = ({ onClose }) => {
           value={search}
           onChange={(e) => setSearch(e.target.value.trimStart())}
           allowClear
-          autoFocus
+          autoFocus={!runtimeCapabilities.android}
           spellCheck={false}
           style={{ paddingLeft: 0 }}
           variant="borderless"

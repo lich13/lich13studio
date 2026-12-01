@@ -19,11 +19,20 @@ type NativeHttpRequest = {
   url: string
   method: string
   headers: NativeHttpHeader[]
-  body?: number[]
   bodyBase64?: string
   bodyText?: string
   taskEpoch?: number
 }
+
+type TauriChannel<T = unknown> = {
+  onmessage: (message: T) => void
+}
+
+type TauriChannelConstructor = new <T = unknown>(onmessage?: (message: T) => void) => TauriChannel<T>
+
+const HTTP_CHANNEL_TAG_DATA = 0
+const HTTP_CHANNEL_TAG_DONE = 1
+const HTTP_CHANNEL_TAG_ERROR = 2
 
 type NativeHttpResponseStart = {
   requestId: string
@@ -56,6 +65,7 @@ type TauriApis = {
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<any>
   rawListen: RawListenFn
   listenChunkEvents: (handler: (event: TauriListenEvent) => void) => Promise<() => void>
+  Channel?: TauriChannelConstructor
 }
 
 const activeChunkReceivers = new Map<string, (payload: NativeHttpChunkEvent) => void>()
@@ -168,10 +178,15 @@ function getTauriApis(): TauriApis | null {
     : undefined
 
   const getCurrentWebviewWindow = tauri?.webviewWindow?.getCurrentWebviewWindow
+  const Channel =
+    !runtimeCapabilities.android && typeof tauri?.core?.Channel === 'function'
+      ? (tauri.core.Channel as TauriChannelConstructor)
+      : undefined
 
   return {
     invoke: invoke as TauriApis['invoke'],
     rawListen,
+    Channel,
     listenChunkEvents: (handler) => {
       if (currentWebviewLabel && typeof getCurrentWebviewWindow === 'function') {
         return getCurrentWebviewWindow().listen(NATIVE_HTTP_CHUNK_EVENT, handler)
@@ -313,19 +328,25 @@ async function tauriNativeFetch(input: RequestInfo | URL, init?: RequestInit): P
 
   request.signal.addEventListener('abort', onAbort, { once: true })
 
-  const consume = (payload: NativeHttpChunkEvent): { byteLength: number; terminal: boolean } => {
+  const consumeBytes = (
+    bytes: Uint8Array | null,
+    done: boolean,
+    error?: string | null
+  ): { byteLength: number; terminal: boolean } => {
     if (streamClosed || aborting) return { byteLength: 0, terminal: false }
-    const decoded = decodeChunkBytes(payload.chunk)
-    const byteLength = decoded?.byteLength ?? 0
-    if (decoded && byteLength > 0) pendingChunks.push(decoded)
-    if (payload.error) pendingError = new Error(payload.error)
-    if (payload.done) {
+    const byteLength = bytes?.byteLength ?? 0
+    if (bytes && byteLength > 0) pendingChunks.push(bytes)
+    if (error) pendingError = new Error(error)
+    if (done) {
       pendingDone = true
       cleanup()
     }
     flushPending()
-    return { byteLength, terminal: Boolean(payload.done || payload.error) }
+    return { byteLength, terminal: Boolean(done || error) }
   }
+
+  const consume = (payload: NativeHttpChunkEvent): { byteLength: number; terminal: boolean } =>
+    consumeBytes(decodeChunkBytes(payload.chunk), payload.done, payload.error)
 
   const receive = (payload: NativeHttpChunkEvent) => {
     if (payload.requestId !== requestId || aborting || streamClosed) return
@@ -369,10 +390,45 @@ async function tauriNativeFetch(input: RequestInfo | URL, init?: RequestInit): P
   if (useAndroidReplay) {
     document.addEventListener('visibilitychange', resumeDelivery)
   }
+  const useBinaryChannel = !useAndroidReplay && typeof apis.Channel === 'function'
+  let onEventChannel: TauriChannel<ArrayBuffer | Uint8Array | number[]> | undefined
   let bodyBuffer: Uint8Array | undefined
   let bodyText: string | undefined
   try {
-    unregisterReceiver = await registerChunkReceiver(apis, requestId, receive)
+    if (useBinaryChannel && apis.Channel) {
+      const errorDecoder = new TextDecoder()
+      const channel = new apis.Channel<ArrayBuffer | Uint8Array | number[]>((raw) => {
+        if (streamClosed || aborting) return
+        let frame: Uint8Array
+        if (raw instanceof Uint8Array) {
+          frame = raw
+        } else if (raw instanceof ArrayBuffer) {
+          frame = new Uint8Array(raw)
+        } else if (Array.isArray(raw)) {
+          frame = Uint8Array.from(raw)
+        } else {
+          return
+        }
+        if (frame.byteLength === 0) return
+        const tag = frame[0]
+        if (tag === HTTP_CHANNEL_TAG_DATA) {
+          if (frame.byteLength > 1) {
+            consumeBytes(frame.subarray(1), false, null)
+          }
+        } else if (tag === HTTP_CHANNEL_TAG_DONE) {
+          consumeBytes(null, true, null)
+        } else if (tag === HTTP_CHANNEL_TAG_ERROR) {
+          const message = frame.byteLength > 1 ? errorDecoder.decode(frame.subarray(1)) : 'Native HTTP stream error'
+          consumeBytes(null, true, message)
+        }
+      })
+      onEventChannel = channel
+      unregisterReceiver = () => {
+        channel.onmessage = () => {}
+      }
+    } else {
+      unregisterReceiver = await registerChunkReceiver(apis, requestId, receive)
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       if (!(input instanceof Request) && typeof init?.body === 'string') {
         bodyText = init.body.length > 0 ? init.body : undefined
@@ -411,7 +467,10 @@ async function tauriNativeFetch(input: RequestInfo | URL, init?: RequestInit): P
   let responseStart: NativeHttpResponseStart
 
   try {
-    responseStart = await apis.invoke('start_http_request', { request: nativeRequest })
+    responseStart = await apis.invoke(
+      'start_http_request',
+      onEventChannel ? { request: nativeRequest, onEvent: onEventChannel } : { request: nativeRequest }
+    )
   } catch (error) {
     cleanup()
 

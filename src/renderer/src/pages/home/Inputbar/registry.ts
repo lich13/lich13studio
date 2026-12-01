@@ -18,19 +18,6 @@ const inputbarRegistry = new Map<InputbarScope, InputbarScopeConfig>([
     }
   ],
   [
-    TopicType.Session,
-    {
-      placeholder: 'Type a message...',
-      minRows: 2,
-      maxRows: 20,
-      showTokenCount: false,
-      showTools: true,
-      toolsCollapsible: false,
-      enableQuickPanel: true,
-      enableDragDrop: true
-    }
-  ],
-  [
     'mini-window',
     {
       minRows: 1,
@@ -43,10 +30,6 @@ const inputbarRegistry = new Map<InputbarScope, InputbarScopeConfig>([
     }
   ]
 ])
-
-export const registerInputbarConfig = (scope: InputbarScope, config: InputbarScopeConfig): void => {
-  inputbarRegistry.set(scope, config)
-}
 
 export const getInputbarConfig = (scope: InputbarScope): InputbarScopeConfig => {
   return inputbarRegistry.get(scope) || inputbarRegistry.get(DEFAULT_INPUTBAR_SCOPE)!

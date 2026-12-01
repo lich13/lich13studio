@@ -1,5 +1,7 @@
 import AssistantAvatar from '@renderer/components/Avatar/AssistantAvatar'
 import { TopicManager } from '@renderer/hooks/useTopic'
+import { useMobileBack } from '@renderer/services/mobile/back'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { Assistant, Topic } from '@renderer/types'
 import { cn } from '@renderer/utils'
 import { Dropdown, Tooltip } from 'antd'
@@ -40,6 +42,8 @@ export function useTopicManageMode(): TopicManageModeState {
     setSelectedIds(new Set())
     setSearchText('')
   }, [])
+
+  useMobileBack(runtimeCapabilities.android && isManageMode, exitManageMode, 'AssistantsDrawer')
 
   const toggleSelectTopic = useCallback((topicId: string) => {
     setSelectedIds((prev) => {

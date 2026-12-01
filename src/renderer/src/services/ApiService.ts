@@ -12,6 +12,7 @@ import { type FetchChatCompletionParams, isSystemProvider } from '@renderer/type
 import { ChunkType } from '@renderer/types/chunk'
 import type { Message } from '@renderer/types/newMessage'
 import { removeSpecialCharactersForTopicName } from '@renderer/utils'
+import { splitApiKeyString } from '@renderer/utils/api'
 import { getErrorMessage } from '@renderer/utils/error'
 import { purifyMarkdownImages } from '@renderer/utils/markdown'
 import { findFileBlocks, getMainTextContent } from '@renderer/utils/messageUtils/find'
@@ -201,7 +202,6 @@ export async function fetchMessagesSummary({
     ...defaultAssistant,
     settings: {
       ...defaultAssistant.settings,
-      reasoning_effort: 'max',
       qwenThinkMode: false
     },
     prompt,
@@ -254,10 +254,7 @@ function getRotatedApiKey(provider: Provider): string {
     return ''
   }
 
-  const keys = provider.apiKey
-    .split(',')
-    .map((key) => key.trim())
-    .filter(Boolean)
+  const keys = splitApiKeyString(provider.apiKey)
 
   if (keys.length === 0) {
     return ''
@@ -281,8 +278,7 @@ function getRotatedApiKey(provider: Provider): string {
   // Log when the last used key is no longer in the list
   if (currentIndex === -1) {
     logger.debug('Last used API key no longer found in provider keys, falling back to first key', {
-      providerId: provider.id,
-      lastUsedKey: lastUsedKey.substring(0, 8) + '...' // Only log first 8 chars for security
+      providerId: provider.id
     })
   }
 

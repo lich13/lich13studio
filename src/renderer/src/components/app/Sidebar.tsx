@@ -93,7 +93,7 @@ const MainMenus: FC = () => {
           onClick={() => {
             navigate(path)
           }}>
-          <Icon theme={theme} className={isActive}>
+          <Icon $theme={theme} className={isActive}>
             {iconNode}
           </Icon>
         </StyledLink>
@@ -130,7 +130,7 @@ const Menus = styled.div`
   gap: 5px;
 `
 
-const Icon = styled.div<{ theme: string }>`
+const Icon = styled.div<{ $theme: string }>`
   width: 33px;
   height: 33px;
   display: flex;
@@ -144,7 +144,7 @@ const Icon = styled.div<{ theme: string }>`
     color: var(--color-icon);
   }
   &:hover {
-    background-color: ${({ theme }) => (theme === 'dark' ? 'var(--color-black)' : 'var(--color-white)')};
+    background-color: ${({ $theme }) => ($theme === 'dark' ? 'var(--color-black)' : 'var(--color-white)')};
     opacity: 0.8;
     cursor: pointer;
     .icon {
@@ -152,7 +152,7 @@ const Icon = styled.div<{ theme: string }>`
     }
   }
   &.active {
-    background-color: ${({ theme }) => (theme === 'dark' ? 'var(--color-black)' : 'var(--color-white)')};
+    background-color: ${({ $theme }) => ($theme === 'dark' ? 'var(--color-black)' : 'var(--color-white)')};
     border: 0.5px solid var(--color-border);
     .icon {
       color: var(--color-primary);

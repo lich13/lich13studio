@@ -1,5 +1,6 @@
 import { useAppInit } from '@renderer/hooks/useAppInit'
 import { useShortcuts } from '@renderer/hooks/useShortcuts'
+import { MobileBackScopeContext } from '@renderer/services/mobile/back'
 import { message, Modal } from 'antd'
 import type { PropsWithChildren } from 'react'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
@@ -123,14 +124,23 @@ const TopViewContainer: React.FC<Props> = ({ children }) => {
     elementsRef.current = []
   }
 
-  const FullScreenContainer: React.FC<PropsWithChildren> = useCallback(({ children }) => {
-    return (
-      <Box flex={1} position="absolute" w="100%" h="100%" className="topview-fullscreen-container">
-        <Box position="absolute" w="100%" h="100%" onClick={() => onBack()} />
-        {children}
-      </Box>
-    )
-  }, [])
+  const FullScreenContainer: React.FC<PropsWithChildren<{ topViewId: string }>> = useCallback(
+    ({ children, topViewId }) => {
+      return (
+        <Box
+          flex={1}
+          position="absolute"
+          w="100%"
+          h="100%"
+          className="topview-fullscreen-container"
+          data-topview-id={topViewId}>
+          <Box position="absolute" w="100%" h="100%" onClick={() => onBack()} />
+          {children}
+        </Box>
+      )
+    },
+    []
+  )
 
   useEffect(() => {
     const blockedEscEvents = new WeakSet<KeyboardEvent>()
@@ -170,8 +180,10 @@ const TopViewContainer: React.FC<Props> = ({ children }) => {
       {messageContextHolder}
       {modalContextHolder}
       {elements.map(({ element: Element, id, seq }) => (
-        <FullScreenContainer key={`TOPVIEW_${id}_${seq}`}>
-          {typeof Element === 'function' ? <Element /> : Element}
+        <FullScreenContainer key={`TOPVIEW_${id}_${seq}`} topViewId={id}>
+          <MobileBackScopeContext value={id}>
+            {typeof Element === 'function' ? <Element /> : Element}
+          </MobileBackScopeContext>
         </FullScreenContainer>
       ))}
     </>

@@ -80,7 +80,7 @@ export default function PlatformSettings({ platform }: { platform: ProviderPlatf
       <Typography.Text code style={{ overflowWrap: 'anywhere' }}>
         {getPlatformHeaders(platform, cache?.version)['User-Agent']}
       </Typography.Text>
-      <Flex justify="space-between" align="center" style={{ margin: '12px 0 22px' }}>
+      <Flex justify="space-between" align="center" gap={8} wrap style={{ margin: '12px 0 22px' }}>
         <SettingHelpText>
           {effectiveCliVersion(platform, cache?.version)} ·{' '}
           {cache?.syncedAt ? new Date(cache.syncedAt).toLocaleString() : t('platform.builtin_version')}

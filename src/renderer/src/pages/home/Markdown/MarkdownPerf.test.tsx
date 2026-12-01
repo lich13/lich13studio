@@ -5,8 +5,10 @@ import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+const mockPerfSettings = { codeShowLineNumbers: true, fontSize: 14 }
 vi.mock('@renderer/hooks/useSettings', () => ({
-  useSettings: () => ({ codeShowLineNumbers: true, fontSize: 14 })
+  useSettings: () => mockPerfSettings,
+  useSetting: (key: keyof typeof mockPerfSettings) => mockPerfSettings[key]
 }))
 vi.mock('@renderer/context/CodeStyleProvider', () => ({
   useCodeStyle: () => ({
@@ -250,6 +252,42 @@ describe('Pure removeAllTopics reducer & Markdown/CodeViewer optimizations', () 
     const elapsedMs = performance.now() - t0
     expect(pathOut.endsWith('$$ x + 1 $$')).toBe(true)
     expect(elapsedMs).toBeLessThan(100)
+
+    // Pathological link brackets + unclosed base64 markdown image must also run linearly without ReDoS
+    const linkBomb = `${'[nested '.repeat(2000)}\\[ a + b \\]`
+    const t1 = performance.now()
+    const linkOut = processLatexBrackets(linkBomb)
+    expect(linkOut.endsWith('$$ a + b $$')).toBe(true)
+    expect(performance.now() - t1).toBeLessThan(100)
+  })
+
+  it('purifies markdown base64 images linearly and matches CJK keywords under default whole-word mode', async () => {
+    const { purifyMarkdownImages } = await import('@renderer/utils/markdown')
+    const { buildKeywordRegex } = await import('@renderer/utils/keywordSearch')
+
+    expect(purifyMarkdownImages('before ![pic](data:image/png;base64,AA BB==) after')).toBe(
+      'before ![pic](image_url) after'
+    )
+    const unclosedBase64 = `![unclosed](data:image/png;base64,${'A '.repeat(10000)}`
+    const t0 = performance.now()
+    expect(purifyMarkdownImages(unclosedBase64)).toBe(unclosedBase64)
+    expect(performance.now() - t0).toBeLessThan(100)
+
+    // Adversarial repeated `![` prefixes must scan in O(N) while still purifying subsequent valid base64 images
+    const repeatedOpenBang = `${'![ '.repeat(40000)}]x`
+    const adversarial = `${repeatedOpenBang}![pic](data:image/png;base64,AA==)`
+    const tAdversarial = performance.now()
+    expect(purifyMarkdownImages(adversarial)).toBe(`${repeatedOpenBang}![pic](image_url)`)
+    expect(performance.now() - tAdversarial).toBeLessThan(100)
+    expect(purifyMarkdownImages('![foo]![bar](data:image/png;base64,AA==)')).toBe('![foo]![bar](image_url)')
+
+    // CJK terms match inside Chinese sentences under default whole-word mode while Latin words preserve word boundaries
+    const cjkRe = buildKeywordRegex('对话', { matchMode: 'whole-word' })
+    expect(cjkRe.test('历史对话搜索功能')).toBe(true)
+    const latinRe = buildKeywordRegex('sms', { matchMode: 'whole-word' })
+    expect(latinRe.test('mechanisms')).toBe(false)
+    expect(latinRe.test('IMr4WSMS5dwa52')).toBe(false)
+    expect(latinRe.test('发送sms验证码')).toBe(true)
   })
 
   it('renders expanded CodeViewer statically without attaching global selectionchange listeners', async () => {

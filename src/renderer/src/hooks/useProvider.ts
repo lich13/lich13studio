@@ -11,14 +11,11 @@ import {
   updateProvider,
   updateProviders
 } from '@renderer/store/llm'
-import type { Assistant, Model, Provider } from '@renderer/types'
-import { isSystemProvider } from '@renderer/types'
+import type { Model, Provider } from '@renderer/types'
 import { withoutTrailingSlash } from '@renderer/utils/api'
 import { isNewApiProvider } from '@renderer/utils/provider'
 import { resolveProviders } from '@shared/platforms'
 import { useCallback, useMemo } from 'react'
-
-import { useDefaultModel } from './useAssistant'
 
 /**
  * Normalizes provider apiHost by removing trailing slashes.
@@ -31,18 +28,10 @@ function normalizeProvider<T extends Provider>(provider: T): T {
   }
 }
 
-export const selectProviders = createSelector([(state: RootState) => state.llm], resolveProviders)
+const selectProviders = createSelector([(state: RootState) => state.llm], resolveProviders)
 
 export const selectEnabledProviders = createSelector(selectProviders, (providers) =>
   providers.map(normalizeProvider).filter((p) => p.enabled)
-)
-
-const selectSystemProviders = createSelector(selectProviders, (providers) =>
-  providers.filter((p) => isSystemProvider(p)).map(normalizeProvider)
-)
-
-const selectUserProviders = createSelector(selectProviders, (providers) =>
-  providers.filter((p) => !isSystemProvider(p)).map(normalizeProvider)
 )
 
 export const selectAllProviders = createSelector(selectProviders, (providers) => providers.map(normalizeProvider))
@@ -58,14 +47,6 @@ export function useProviders() {
     updateProvider: (updates: Partial<Provider> & { id: string }) => dispatch(updateProvider(updates)),
     updateProviders: (providers: Provider[]) => dispatch(updateProviders(providers))
   }
-}
-
-export function useSystemProviders() {
-  return useAppSelector(selectSystemProviders)
-}
-
-export function useUserProviders() {
-  return useAppSelector(selectUserProviders)
 }
 
 export function useAllProviders() {
@@ -107,11 +88,4 @@ export function useProvider(id: string) {
     removeModel: (model: Model) => dispatch(removeModel({ providerId: id, model })),
     updateModel: (model: Model) => dispatch(updateModel({ providerId: id, model }))
   }
-}
-
-export function useProviderByAssistant(assistant: Assistant) {
-  const { defaultModel } = useDefaultModel()
-  const model = assistant.model || defaultModel
-  const { provider } = useProvider(model?.provider ?? '')
-  return provider
 }

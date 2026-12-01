@@ -1,6 +1,5 @@
 import { useTheme } from '@renderer/context/ThemeProvider'
 import { usePromptProcessor } from '@renderer/hooks/usePromptProcessor'
-import AssistantSettingsPopup from '@renderer/pages/settings/AssistantSettings'
 import type { Assistant, Topic } from '@renderer/types'
 import type { FC } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -28,7 +27,10 @@ const Prompt: FC<Props> = ({ assistant, topic }) => {
   return (
     <Container
       className="system-prompt"
-      onClick={() => AssistantSettingsPopup.show({ assistant, tab: 'prompt' })}
+      onClick={async () => {
+        const { default: AssistantSettingsPopup } = await import('@renderer/pages/settings/AssistantSettings')
+        await AssistantSettingsPopup.show({ assistant, tab: 'prompt' })
+      }}
       $isDark={isDark}>
       <Text>{processedPrompt || prompt}</Text>
     </Container>

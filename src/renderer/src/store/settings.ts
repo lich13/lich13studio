@@ -1,36 +1,15 @@
-/**
- * @deprecated Scheduled for removal in v2.0.0
- * --------------------------------------------------------------------------
- * ⚠️ NOTICE: V2 DATA&UI REFACTORING (by 0xfullex)
- * --------------------------------------------------------------------------
- * STOP: Feature PRs affecting this file are currently BLOCKED.
- * Only critical bug fixes are accepted during this migration phase.
- *
- * This file is being refactored to v2 standards.
- * Any non-critical changes will conflict with the ongoing work.
- *
- * 🔗 Context & Status:
- * - Contribution Hold: https://github.com/CherryHQ/cherry-studio/issues/10954
- * - v2 Refactor PR   : https://github.com/CherryHQ/cherry-studio/pull/10162
- * --------------------------------------------------------------------------
- */
 import type { PayloadAction } from '@reduxjs/toolkit'
 import { createSlice } from '@reduxjs/toolkit'
 import { DEFAULT_STREAM_OPTIONS_INCLUDE_USAGE, isMac } from '@renderer/config/constant'
-import { TRANSLATE_PROMPT } from '@renderer/config/prompts'
 import { DEFAULT_SIDEBAR_ICONS } from '@renderer/config/sidebar'
 import type {
-  ApiServerConfig,
   AssistantsSortType,
   ChatRequestMode,
   CodeStyleVarious,
   LanguageVarious,
   MathEngine,
-  MinAppRegionFilter,
   OpenAIServiceTier,
-  PaintingProvider,
-  SidebarIcon,
-  TranslateLanguageCode
+  SidebarIcon
 } from '@renderer/types'
 import { ThemeMode } from '@renderer/types'
 import type {
@@ -38,7 +17,6 @@ import type {
   OpenAIReasoningSummary,
   OpenAIVerbosity
 } from '@renderer/types/aiCoreTypes'
-import { API_SERVER_DEFAULTS, UpgradeChannel } from '@shared/config/constant'
 
 export type SendMessageShortcut = 'Enter' | 'Shift+Enter' | 'Ctrl+Enter' | 'Command+Enter' | 'Alt+Enter'
 
@@ -60,14 +38,9 @@ export interface SettingsState {
   sendMessageShortcut: SendMessageShortcut
   chatRequestMode: ChatRequestMode
   language: LanguageVarious
-  targetLanguage: TranslateLanguageCode
-  proxyMode: 'system' | 'custom' | 'none'
-  proxyUrl?: string
-  proxyBypassRules?: string
   userName: string
   userId: string
   showPrompt: boolean
-  showMessageDivider: boolean
   messageFont: 'system' | 'serif'
   showInputEstimatedTokens: boolean
   launchOnBoot: boolean
@@ -86,14 +59,7 @@ export interface SettingsState {
   pasteLongTextThreshold: number
   clickAssistantToShowTopic: boolean
   autoCheckUpdate: boolean
-  testPlan: boolean
-  testChannel: UpgradeChannel
   renderInputMessageAsMarkdown: boolean
-  // 代码执行
-  codeExecution: {
-    enabled: boolean
-    timeoutMinutes: number
-  }
   codeEditor: {
     enabled: boolean
     themeLight: string
@@ -102,11 +68,6 @@ export interface SettingsState {
     foldGutter: boolean
     autocompletion: boolean
     keymap: boolean
-  }
-  /** @deprecated use codeViewer instead */
-  codePreview: {
-    themeLight: CodeStyleVarious
-    themeDark: CodeStyleVarious
   }
   codeViewer: {
     themeLight: CodeStyleVarious
@@ -137,9 +98,6 @@ export interface SettingsState {
   webdavSkipBackupFile: boolean
   webdavDisableStream: boolean
   webdavUseZoteroAgent: boolean
-  translateModelPrompt: string
-  autoTranslateWithSpace: boolean
-  showTranslateConfirm: boolean
   enableTopicNaming: boolean
   topicNamingPrompt: string
   // 消息操作确认设置
@@ -151,12 +109,8 @@ export interface SettingsState {
     disabled: SidebarIcon[]
   }
   narrowMode: boolean
-  // QuickAssistant
-  enableQuickAssistant: boolean
-  clickTrayToShowQuickAssistant: boolean
   multiModelMessageStyle: MultiModelMessageStyle
   readClipboardAtStartup: boolean
-  markdownExportPath: string | null
   forceDollarMathInMarkdown: boolean
   useTopicNamingForMessageTitle: boolean
   showModelNameInMarkdown: boolean
@@ -165,23 +119,8 @@ export interface SettingsState {
   excludeCitationsInExport: boolean
   standardizeCitationsInExport: boolean
   defaultObsidianVault: string | null
-  /** This state is actaully default assistant preset */
-  defaultAgent: string | null
-  // 订阅的助手地址
-  agentssubscribeUrl: string | null
-  // MinApps
-  maxKeepAliveMinapps: number
-  showOpenedMinappsInSidebar: boolean
-  minappsOpenLinkExternal: boolean
-  /** Mini app region filter: 'auto' (detect from IP), 'CN', or 'Global' */
-  minAppRegion: MinAppRegionFilter
   enableSpellCheck: boolean
-  spellCheckLanguages: string[]
   enableQuickPanelTriggers: boolean
-  // 硬件加速设置
-  disableHardwareAcceleration: boolean
-  // 使用系统标题栏 (仅Linux)
-  useSystemTitleBar: boolean
   exportMenuOptions: {
     markdown: boolean
     markdown_reason: boolean
@@ -212,13 +151,8 @@ export interface SettingsState {
   localBackupSyncInterval: number
   localBackupMaxBackups: number
   localBackupSkipBackupFile: boolean
-  defaultPaintingProvider: PaintingProvider
-  // Developer mode
-  enableDeveloperMode: boolean
   // UI
   navbarPosition: 'left' | 'top'
-  // API Server
-  apiServer: ApiServerConfig
   showMessageOutline: boolean
 }
 
@@ -231,14 +165,9 @@ export const initialState: SettingsState = {
   sendMessageShortcut: 'Enter',
   chatRequestMode: 'stream',
   language: 'zh-CN',
-  targetLanguage: 'en-us',
-  proxyMode: 'system',
-  proxyUrl: undefined,
-  proxyBypassRules: undefined,
   userName: '',
-  userId: crypto.randomUUID(),
+  userId: '',
   showPrompt: true,
-  showMessageDivider: true,
   messageFont: 'system',
   showInputEstimatedTokens: false,
   launchOnBoot: false,
@@ -261,13 +190,7 @@ export const initialState: SettingsState = {
   pasteLongTextThreshold: 1500,
   clickAssistantToShowTopic: true,
   autoCheckUpdate: true,
-  testPlan: false,
-  testChannel: UpgradeChannel.LATEST,
   renderInputMessageAsMarkdown: false,
-  codeExecution: {
-    enabled: false,
-    timeoutMinutes: 1
-  },
   codeEditor: {
     enabled: false,
     themeLight: 'auto',
@@ -276,11 +199,6 @@ export const initialState: SettingsState = {
     foldGutter: false,
     autocompletion: true,
     keymap: false
-  },
-  /** @deprecated use codeViewer instead */
-  codePreview: {
-    themeLight: 'auto',
-    themeDark: 'auto'
   },
   codeViewer: {
     themeLight: 'auto',
@@ -309,9 +227,6 @@ export const initialState: SettingsState = {
   webdavSkipBackupFile: false,
   webdavDisableStream: false,
   webdavUseZoteroAgent: false,
-  translateModelPrompt: TRANSLATE_PROMPT,
-  autoTranslateWithSpace: false,
-  showTranslateConfirm: true,
   enableTopicNaming: true,
   topicNamingPrompt: '',
   sidebarIcons: {
@@ -319,11 +234,8 @@ export const initialState: SettingsState = {
     disabled: []
   },
   narrowMode: false,
-  enableQuickAssistant: false,
-  clickTrayToShowQuickAssistant: false,
   readClipboardAtStartup: true,
   multiModelMessageStyle: 'horizontal',
-  markdownExportPath: null,
   forceDollarMathInMarkdown: false,
   useTopicNamingForMessageTitle: false,
   showModelNameInMarkdown: false,
@@ -332,23 +244,11 @@ export const initialState: SettingsState = {
   excludeCitationsInExport: false,
   standardizeCitationsInExport: false,
   defaultObsidianVault: null,
-  defaultAgent: null,
-  agentssubscribeUrl: '',
-  // MinApps
-  maxKeepAliveMinapps: 3,
-  showOpenedMinappsInSidebar: true,
-  minappsOpenLinkExternal: false,
-  minAppRegion: 'auto',
   enableSpellCheck: false,
-  spellCheckLanguages: [],
   enableQuickPanelTriggers: false,
   // 消息操作确认设置
   confirmDeleteMessage: true,
   confirmRegenerateMessage: true,
-  // 硬件加速设置
-  disableHardwareAcceleration: false,
-  // 使用系统标题栏 (仅Linux)
-  useSystemTitleBar: false,
   exportMenuOptions: {
     markdown: true,
     markdown_reason: true,
@@ -376,18 +276,8 @@ export const initialState: SettingsState = {
   localBackupSyncInterval: 0,
   localBackupMaxBackups: 0,
   localBackupSkipBackupFile: false,
-  defaultPaintingProvider: 'cherryin',
-  // Developer mode
-  enableDeveloperMode: false,
   // UI
   navbarPosition: 'left',
-  // API Server
-  apiServer: {
-    enabled: false,
-    host: API_SERVER_DEFAULTS.HOST,
-    port: API_SERVER_DEFAULTS.PORT,
-    apiKey: `cs-sk-${crypto.randomUUID()}`
-  },
   showMessageOutline: false
 }
 
@@ -415,9 +305,6 @@ const settingsSlice = createSlice({
     },
     setChatRequestMode: (state, action: PayloadAction<ChatRequestMode>) => {
       state.chatRequestMode = action.payload
-    },
-    setTargetLanguage: (state, action: PayloadAction<TranslateLanguageCode>) => {
-      state.targetLanguage = action.payload
     },
     setUserName: (state, action: PayloadAction<string>) => {
       state.userName = action.payload
@@ -663,9 +550,6 @@ const settingsSlice = createSlice({
     setLocalBackupSkipBackupFile: (state, action: PayloadAction<boolean>) => {
       state.localBackupSkipBackupFile = action.payload
     },
-    setEnableDeveloperMode: (state, action: PayloadAction<boolean>) => {
-      state.enableDeveloperMode = action.payload
-    },
     setNavbarPosition: (state, action: PayloadAction<'left' | 'top'>) => {
       state.navbarPosition = action.payload
     },
@@ -685,7 +569,6 @@ export const {
   setAssistantsTabSortType,
   setSendMessageShortcut,
   setChatRequestMode,
-  setTargetLanguage,
   setUserName,
   setShowPrompt,
   setMessageFont,
@@ -752,7 +635,6 @@ export const {
   setLocalBackupSyncInterval,
   setLocalBackupMaxBackups,
   setLocalBackupSkipBackupFile,
-  setEnableDeveloperMode,
   setNavbarPosition,
   setShowMessageOutline
 } = settingsSlice.actions

@@ -117,15 +117,15 @@
   white-space: pre;
 }
 
-.markdown p code,
-.markdown li code {
-  background: var(--color-background-mute);
-  padding: 3px 5px;
+.markdown :not(pre) > code {
+  background: var(--color-inline-code-background);
+  color: var(--color-inline-code-text);
+  font-size: 0.88em;
+  padding: 2px 5px;
   margin: 0 2px;
   border-radius: 5px;
-  word-break: keep-all;
-  white-space: pre;
-  text-wrap: wrap;
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 
 .markdown code {
@@ -173,13 +173,17 @@
   position: relative;
 }
 
+.markdown .table-wrapper {
+  margin: 1.5em 0;
+}
+
 .markdown table {
   --table-border-radius: 8px;
-  margin: 2em 0;
+  margin: 0;
   font-size: 0.9em;
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-radius: var(--table-border-radius);
-  overflow: hidden;
   border-collapse: separate;
   border: 0.5px solid var(--color-border);
   border-spacing: 0;
@@ -189,7 +193,8 @@
 .markdown td {
   border-right: 0.5px solid var(--color-border);
   border-bottom: 0.5px solid var(--color-border);
-  padding: 0.5em;
+  padding: 0.5em 0.75em;
+  vertical-align: top;
 }
 
 .markdown th:last-child,
@@ -257,8 +262,8 @@
   border-radius: 50%;
   background-color: var(--color-reference);
   color: var(--color-reference-text);
-  padding: 2px 5px;
-  zoom: 0.8;
+  padding: 1px 4px;
+  font-size: 0.7em;
 }
 
 .markdown sup > span.link {

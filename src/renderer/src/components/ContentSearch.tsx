@@ -1,5 +1,7 @@
 import { ActionIconButton } from '@renderer/components/Buttons'
 import NarrowLayout from '@renderer/pages/home/Messages/NarrowLayout'
+import { useMobileBack } from '@renderer/services/mobile/back'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { scrollElementIntoView } from '@renderer/utils'
 import { clearSearchHighlights, setSearchHighlights } from '@renderer/utils/searchHighlights'
 import { Tooltip } from 'antd'
@@ -66,12 +68,16 @@ const findRangesInTarget = (
 
   const escapedSearchText = escapeRegExp(searchText)
 
-  // 检查搜索文本是否仅包含拉丁字母
-  const hasOnlyLatinLetters = /^[a-zA-Z\s]+$/.test(searchText)
-
-  // 只有当搜索文本仅包含拉丁字母时才应用大小写敏感
-  const regexFlags = hasOnlyLatinLetters && isCaseSensitive ? 'g' : 'gi'
-  const regexPattern = isWholeWord ? `\\b${escapedSearchText}\\b` : escapedSearchText
+  const regexFlags = isCaseSensitive ? 'gu' : 'giu'
+  let regexPattern = escapedSearchText
+  if (isWholeWord) {
+    const firstChar = Array.from(searchText)[0] ?? ''
+    const lastChar = Array.from(searchText).at(-1) ?? ''
+    const isAsciiWord = (ch: string) => /[A-Za-z0-9_]/.test(ch)
+    const prefix = isAsciiWord(firstChar) ? '(?<![A-Za-z0-9_])' : ''
+    const suffix = isAsciiWord(lastChar) ? '(?![A-Za-z0-9_])' : ''
+    regexPattern = `${prefix}${escapedSearchText}${suffix}`
+  }
   const searchRegex = new RegExp(regexPattern, regexFlags)
   const treeWalker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, filter)
   const allTextNodes: { node: Node; startOffset: number; endOffset: number }[] = []
@@ -280,6 +286,7 @@ export const ContentSearch = React.forwardRef<ContentSearchRef, Props>(
     useEffect(() => {
       return () => {
         _searchHandlerDebounce.cancel()
+        clearSearchHighlights()
       }
     }, [_searchHandlerDebounce])
 
@@ -334,6 +341,7 @@ export const ContentSearch = React.forwardRef<ContentSearchRef, Props>(
     }, [includeUser, onIncludeUserChange, searchInputFocus])
 
     useImperativeHandle(ref, () => implementation, [implementation])
+    useMobileBack(runtimeCapabilities.android && enableContentSearch, implementation.disable)
 
     useEffect(() => {
       const shouldScroll = shouldScrollOnLocateRef.current
@@ -477,6 +485,7 @@ const InputWrapper = styled.div`
   display: flex;
   align-items: center;
   flex: 1 1 auto; /* Take up input's previous space */
+  min-width: 0;
 `
 
 const Input = styled.input`
@@ -485,6 +494,7 @@ const Input = styled.input`
   background-color: transparent;
   outline: none;
   width: 100%;
+  min-width: 0;
   padding: 0 5px; /* Adjust padding, wrapper will handle spacing */
   flex: 1; /* Allow input to grow */
   font-size: 14px;

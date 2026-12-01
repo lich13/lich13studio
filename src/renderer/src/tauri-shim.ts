@@ -24,6 +24,7 @@ type AnyRecord = Record<string, any>
 const WORD_DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const logger = loggerService.withContext('TauriShim')
 const STORE_SYNC_EVENT = 'store-sync'
+const STORE_SYNC_PEER_EVENT = 'store-sync-peer'
 
 const globalWindow = window as AnyRecord
 globalWindow.__LICH13_TAURI_SHIM__ = true
@@ -31,6 +32,10 @@ const tauri = globalWindow.__TAURI__
 const previewMode = new URL(window.location.href).searchParams.has('tauri-preview')
 const storeSyncSourceId =
   globalWindow.crypto?.randomUUID?.() ?? `store-sync-${Date.now()}-${Math.random().toString(36).slice(2)}`
+const isMiniWindowContext = () =>
+  typeof window !== 'undefined' && (window.location.pathname.includes('mini') || window.location.hash.includes('mini'))
+const activeStoreSyncPeers = new Set<string>()
+let peerListenerCleanup: (() => void) | null = null
 const mockInvoke = async (command: string) => {
   if (command === 'app_info') {
     return {
@@ -331,6 +336,31 @@ if (systemThemeMediaQuery) {
 type CachedFileEntry = { fileName: string; ext: string; blob: Blob; text?: string }
 const MAX_FILE_CACHE_ENTRIES = 64
 const MAX_FILE_CACHE_BYTES = 16 * 1024 * 1024
+const MAX_BACKUP_JSON_BYTES = 512 * 1024 * 1024
+const MAX_BACKUP_SIZE_ERROR = 'Backup file exceeds maximum supported size (512 MiB)'
+
+const utf8ByteLength = (text: string): number => {
+  let bytes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
 const isMemoryCacheKey = (key: string) => key.startsWith('memory://')
 const fileCache = new Map<string, CachedFileEntry>()
 const fileAliasMap = new Map<string, string>()
@@ -339,6 +369,25 @@ let fileCacheDiskEntries = 0
 const fileObjectMap = new WeakMap<File, string>()
 const pendingFileRegistrations = new Map<string, Promise<AnyRecord>>()
 let cachedAppInfo: AnyRecord | null = null
+
+const getCachedEntrySize = (entry: CachedFileEntry) => entry.blob.size + (entry.text ? entry.text.length * 2 : 0)
+
+const evictDiskCacheToFit = (extraBytes: number, reservedEntries = 0) => {
+  while (
+    fileCacheDiskEntries + reservedEntries > MAX_FILE_CACHE_ENTRIES ||
+    (fileCacheDiskEntries > 0 && fileCacheDiskBytes + extraBytes > MAX_FILE_CACHE_BYTES)
+  ) {
+    let oldestDiskKey: string | undefined
+    for (const candidateKey of fileCache.keys()) {
+      if (!isMemoryCacheKey(candidateKey)) {
+        oldestDiskKey = candidateKey
+        break
+      }
+    }
+    if (oldestDiskKey === undefined) break
+    deleteCachedFileEntry(oldestDiskKey)
+  }
+}
 
 const deleteCachedFileEntry = (key: string) => {
   const canonicalKey = fileAliasMap.get(key) ?? key
@@ -352,7 +401,7 @@ const deleteCachedFileEntry = (key: string) => {
   if (!existing) return
   fileCache.delete(canonicalKey)
   if (!isMemoryCacheKey(canonicalKey)) {
-    fileCacheDiskBytes = Math.max(0, fileCacheDiskBytes - existing.blob.size)
+    fileCacheDiskBytes = Math.max(0, fileCacheDiskBytes - getCachedEntrySize(existing))
     fileCacheDiskEntries = Math.max(0, fileCacheDiskEntries - 1)
   }
 }
@@ -376,28 +425,46 @@ const touchCachedFileEntry = (key: string): CachedFileEntry | undefined => {
 const setCachedFileEntry = (key: string, entry: CachedFileEntry) => {
   deleteCachedFileEntry(key)
   const isMemory = isMemoryCacheKey(key)
-  if (!isMemory && entry.blob.size > MAX_FILE_CACHE_BYTES) {
+  const entrySize = getCachedEntrySize(entry)
+  if (!isMemory && entrySize > MAX_FILE_CACHE_BYTES) {
     return
   }
   if (!isMemory) {
-    while (
-      fileCacheDiskEntries >= MAX_FILE_CACHE_ENTRIES ||
-      (fileCacheDiskEntries > 0 && fileCacheDiskBytes + entry.blob.size > MAX_FILE_CACHE_BYTES)
-    ) {
-      let oldestDiskKey: string | undefined
-      for (const candidateKey of fileCache.keys()) {
-        if (!isMemoryCacheKey(candidateKey)) {
-          oldestDiskKey = candidateKey
-          break
-        }
-      }
-      if (oldestDiskKey === undefined) break
-      deleteCachedFileEntry(oldestDiskKey)
-    }
-    fileCacheDiskBytes += entry.blob.size
+    evictDiskCacheToFit(entrySize, 1)
+    fileCacheDiskBytes += entrySize
     fileCacheDiskEntries += 1
   }
   fileCache.set(key, entry)
+}
+
+const setCachedFileText = (key: string, entry: CachedFileEntry, text: string) => {
+  const canonicalKey = fileAliasMap.get(key) ?? key
+  const prevTextBytes = entry.text ? entry.text.length * 2 : 0
+  const nextTextBytes = text.length * 2
+  entry.text = text
+  if (!isMemoryCacheKey(canonicalKey) && fileCache.get(canonicalKey) === entry) {
+    const delta = nextTextBytes - prevTextBytes
+    if (getCachedEntrySize(entry) > MAX_FILE_CACHE_BYTES) {
+      deleteCachedFileEntry(canonicalKey)
+      return
+    }
+    if (delta > 0) {
+      fileCacheDiskBytes += delta
+      while (fileCacheDiskEntries > 1 && fileCacheDiskBytes > MAX_FILE_CACHE_BYTES) {
+        let oldestDiskKey: string | undefined
+        for (const candidateKey of fileCache.keys()) {
+          if (!isMemoryCacheKey(candidateKey) && candidateKey !== canonicalKey) {
+            oldestDiskKey = candidateKey
+            break
+          }
+        }
+        if (oldestDiskKey === undefined) break
+        deleteCachedFileEntry(oldestDiskKey)
+      }
+    } else if (delta < 0) {
+      fileCacheDiskBytes = Math.max(0, fileCacheDiskBytes + delta)
+    }
+  }
 }
 type ProgressPayload = {
   stage: string
@@ -605,13 +672,33 @@ const registerBlob = async (blob: Blob, fileName: string, explicitPath?: string)
 }
 
 const registerBrowserFile = async (file: File) => {
-  const existing = fileObjectMap.get(file)
-  if (existing) {
-    return existing
+  const existingPath = fileObjectMap.get(file)
+  if (existingPath) {
+    const ext = normalizeExt(file.name)
+    const mime = attachmentMime(file.name, file.type)
+    return {
+      id: managedAttachmentId(existingPath, ext) || createId('file'),
+      name: file.name.replace(ext, ''),
+      origin_name: file.name,
+      fileName: file.name,
+      ext,
+      filePath: existingPath,
+      path: existingPath,
+      size: file.size,
+      type: mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('text/')
+          ? 'text'
+          : mime.includes('pdf') || mime.includes('json') || mime.includes('markdown')
+            ? 'document'
+            : 'other',
+      created_at: new Date().toISOString(),
+      count: 1
+    }
   }
   const meta = await registerBlob(file, file.name)
   fileObjectMap.set(file, meta.path)
-  return meta.path
+  return meta
 }
 
 const toUint8Array = (raw: unknown): Uint8Array => {
@@ -671,7 +758,10 @@ const readBlobAsDataUrl = (blob: Blob) =>
   })
 
 const readBlobAsUint8Array = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer())
-const toBlobPart = (data: Uint8Array) => {
+const toBlobPart = (data: Uint8Array): ArrayBuffer => {
+  if (data.buffer instanceof ArrayBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
+    return data.buffer
+  }
   const clone = new Uint8Array(data.byteLength)
   clone.set(data)
   return clone.buffer
@@ -793,7 +883,18 @@ const pickFiles = async (multiple = true, filters?: Array<{ name: string; extens
             const ext = normalizeExt(file.name)
             const needsInlineContent = !persist && !/\.(zip|lich13backup)$/i.test(file.name)
             if (needsInlineContent) {
-              const content = new Uint8Array(await file.arrayBuffer())
+              if (typeof file.size === 'number' && file.size > MAX_BACKUP_JSON_BYTES) {
+                throw new Error(MAX_BACKUP_SIZE_ERROR)
+              }
+              const boundedBlob = typeof file.slice === 'function' ? file.slice(0, MAX_BACKUP_JSON_BYTES + 1) : file
+              if (typeof boundedBlob.size === 'number' && boundedBlob.size > MAX_BACKUP_JSON_BYTES) {
+                throw new Error(MAX_BACKUP_SIZE_ERROR)
+              }
+              const rawBuffer = await boundedBlob.arrayBuffer()
+              if (rawBuffer.byteLength > MAX_BACKUP_JSON_BYTES) {
+                throw new Error(MAX_BACKUP_SIZE_ERROR)
+              }
+              const content = new Uint8Array(rawBuffer)
               const mime = attachmentMime(file.name, file.type, content)
               const path = `memory://${createId('backup')}/${file.name}`
               return {
@@ -812,26 +913,14 @@ const pickFiles = async (multiple = true, filters?: Array<{ name: string; extens
               }
             }
             // A backup must never be copied into the attachments included in the next backup.
-            const path = persist
+            // Reuse metadata returned by registerBlob/registerBrowserFile directly so >16 MiB
+            // attachments are never immediately read back across IPC.
+            const meta = persist
               ? await registerBrowserFile(file)
-              : (await registerBlob(file, file.name, `memory://${createId('backup')}/${file.name}`)).path
-            const meta = await getCachedFile(path)
+              : await registerBlob(file, file.name, `memory://${createId('backup')}/${file.name}`)
             return {
-              id: managedAttachmentId(path, ext) || createId('file'),
-              name: file.name.replace(ext, ''),
-              origin_name: file.name,
-              fileName: file.name,
-              ext,
-              filePath: path,
-              path,
-              size: file.size,
-              type: meta?.blob.type.startsWith('image/')
-                ? 'image'
-                : meta?.blob.type.startsWith('text/')
-                  ? 'text'
-                  : 'document',
-              created_at: new Date().toISOString(),
-              count: 1
+              ...meta,
+              type: meta.type === 'image' || meta.type === 'text' ? meta.type : 'document'
             }
           })
         )
@@ -878,6 +967,60 @@ const getAppInfo = async () => {
 
 const QUOTE_TO_MAIN_EVENT = 'lich13:quote-to-main-window'
 
+const listenTauriEvent = <T>(eventName: string, handler: (event: { payload?: T }) => void): (() => void) => {
+  if (!tauri?.event?.listen) {
+    return createCleanup()
+  }
+  let cleanup = createCleanup()
+  let disposed = false
+  void Promise.resolve(tauri.event.listen(eventName, handler))
+    .then((unlisten: () => void) => {
+      if (disposed) {
+        unlisten()
+      } else {
+        cleanup = unlisten
+      }
+    })
+    .catch((error) => {
+      logger.warn(`Failed to subscribe to Tauri event ${eventName}:`, error as Error)
+    })
+  return () => {
+    disposed = true
+    cleanup()
+    cleanup = createCleanup()
+  }
+}
+
+const writeLocalBackupArchive = async (
+  fileName: string,
+  destinationPath: string | null | undefined,
+  skipBackupFile: boolean,
+  compressingProgress: number
+) => {
+  try {
+    const snapshot = await buildBackupSnapshot()
+    const payload = JSON.stringify(snapshot)
+    emitBackupProgress({ stage: 'compressing', progress: compressingProgress, total: 100 })
+    if (invoke) {
+      await invoke('backup_to_local_dir', {
+        fileName,
+        localBackupDir: destinationPath || null,
+        payload,
+        skipBackupFile
+      })
+      emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
+      return true
+    }
+    const blob = new Blob([payload], { type: 'application/json' })
+    downloadBlob(fileName.replace(/\.zip$/i, '.json'), blob)
+    emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
+    return true
+  } catch (error) {
+    emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
+    throw error
+  }
+}
+
 const noOpAsync = async (...args: any[]) => {
   void args
   return undefined
@@ -918,10 +1061,7 @@ const api = {
     }
     return null
   },
-  hasWritePermission: async () => true,
   resolvePath: async (value: string) => value,
-  isPathInside: async (childPath: string, parentPath: string) =>
-    childPath === parentPath || childPath.startsWith(parentPath),
   relaunchApp: async () => {
     if (!previewMode && invoke && !runtimeCapabilities.android) {
       await invoke('close_mini_window').catch(() => {})
@@ -961,22 +1101,12 @@ const api = {
       await tauri.event.emit(QUOTE_TO_MAIN_EVENT, text)
     }
   },
-  onQuoteToMainWindow: (callback: (text: string) => void) => {
-    if (tauri?.event?.listen) {
-      let cleanup = createCleanup()
-      void tauri.event
-        .listen(QUOTE_TO_MAIN_EVENT, (event: { payload?: string }) => {
-          if (typeof event.payload === 'string') {
-            callback(event.payload)
-          }
-        })
-        .then((unlisten: () => void) => {
-          cleanup = unlisten
-        })
-      return () => cleanup()
-    }
-    return createCleanup()
-  },
+  onQuoteToMainWindow: (callback: (text: string) => void) =>
+    listenTauriEvent<string>(QUOTE_TO_MAIN_EVENT, (event) => {
+      if (typeof event.payload === 'string') {
+        callback(event.payload)
+      }
+    }),
   onThemeUpdated: (callback: (theme: 'light' | 'dark') => void) => {
     themeListeners.add(callback)
     callback(emitThemeUpdated())
@@ -1001,7 +1131,21 @@ const api = {
   isFullScreen: async () => Boolean(document.fullscreenElement),
   getSystemFonts,
   shell: {
-    openExternal: openExternalUrl
+    openExternal: openExternalUrl,
+    openHtmlArtifact: async (html: string, fileName = 'artifacts-preview.html') => {
+      if (!invoke) {
+        const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+        const url = URL.createObjectURL(blob)
+        window.open(url, '_blank', 'noopener,noreferrer')
+        setTimeout(() => URL.revokeObjectURL(url), 5000)
+        return true
+      }
+      if (runtimeCapabilities.android) {
+        await mobileCommand('openHtmlArtifact', { html, fileName })
+        return true
+      }
+      return invoke('open_html_artifact', { html, fileName })
+    }
   },
   notification: {
     send: async (notification: AnyRecord) => {
@@ -1087,80 +1231,152 @@ const api = {
   },
   zip: {
     decompress: async (input: Uint8Array | ArrayBuffer | string) => {
-      if (typeof input === 'string') return input
+      if (typeof input === 'string') {
+        if (
+          input.length > MAX_BACKUP_JSON_BYTES ||
+          (input.length * 3 > MAX_BACKUP_JSON_BYTES && utf8ByteLength(input) > MAX_BACKUP_JSON_BYTES)
+        ) {
+          throw new Error(MAX_BACKUP_SIZE_ERROR)
+        }
+        return input
+      }
       const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
+      if (bytes.byteLength > MAX_BACKUP_JSON_BYTES) {
+        throw new Error(MAX_BACKUP_SIZE_ERROR)
+      }
       if (
         bytes.byteLength >= 2 &&
         bytes[0] === 0x1f &&
         bytes[1] === 0x8b &&
         typeof DecompressionStream === 'function'
       ) {
-        const stream = new Blob([toBlobPart(bytes)]).stream().pipeThrough(new DecompressionStream('gzip'))
-        return await new Response(stream).text()
+        const sourceStream: ReadableStream<Uint8Array<ArrayBuffer>> =
+          typeof ReadableStream === 'function'
+            ? new ReadableStream<Uint8Array<ArrayBuffer>>({
+                start(controller) {
+                  controller.enqueue(new Uint8Array(toBlobPart(bytes)))
+                  controller.close()
+                }
+              })
+            : new Blob([toBlobPart(bytes)]).stream()
+        const reader = sourceStream.pipeThrough(new DecompressionStream('gzip')).getReader()
+        const decoder = new TextDecoder()
+        const chunks: string[] = []
+        let totalBytes = 0
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+            totalBytes += value.byteLength
+            if (totalBytes > MAX_BACKUP_JSON_BYTES) {
+              await reader.cancel(MAX_BACKUP_SIZE_ERROR).catch(() => {})
+              throw new Error(MAX_BACKUP_SIZE_ERROR)
+            }
+            chunks.push(decoder.decode(value, { stream: true }))
+          }
+          const tail = decoder.decode()
+          if (tail) chunks.push(tail)
+          return chunks.join('')
+        } finally {
+          reader.releaseLock()
+        }
       }
       return new TextDecoder().decode(bytes)
     }
   },
   storeSync: {
     onUpdate: async (action: AnyRecord) => {
-      if (!tauri?.event?.emit) return
+      if (runtimeCapabilities.android || !tauri?.event?.emit) return
+      // On desktop main window, skip cross-window IPC when no peer (mini) window is open.
+      if (!isMiniWindowContext() && activeStoreSyncPeers.size === 0) return
       await tauri.event.emit(STORE_SYNC_EVENT, { sourceId: storeSyncSourceId, action })
     },
-    onBroadcast: (callback: (action: AnyRecord) => void) => {
-      let cleanup = createCleanup()
-      if (tauri?.event?.listen) {
-        void tauri.event
-          .listen(STORE_SYNC_EVENT, (event: { payload?: { sourceId?: string; action?: AnyRecord } }) => {
+    onBroadcast: (callback: (action: AnyRecord) => void) =>
+      listenTauriEvent<{ sourceId?: string; action?: AnyRecord }>(STORE_SYNC_EVENT, (event) => {
+        const payload = event.payload
+        if (!payload?.action || payload.sourceId === storeSyncSourceId) return
+        callback({
+          ...payload.action,
+          meta: {
+            ...payload.action.meta,
+            fromSync: true,
+            source: `tauri:${payload.sourceId || 'unknown'}`
+          }
+        })
+      }),
+    subscribe: async () => {
+      if (runtimeCapabilities.android || !tauri?.event) return
+      if (!peerListenerCleanup) {
+        peerListenerCleanup = listenTauriEvent<{ sourceId?: string; open?: boolean; kind?: string }>(
+          STORE_SYNC_PEER_EVENT,
+          (event) => {
             const payload = event.payload
-            if (!payload?.action || payload.sourceId === storeSyncSourceId) return
-            callback({
-              ...payload.action,
-              meta: {
-                ...payload.action.meta,
-                fromSync: true,
-                source: `tauri:${payload.sourceId || 'unknown'}`
+            if (!payload?.sourceId || payload.sourceId === storeSyncSourceId) return
+            if (payload.open) {
+              activeStoreSyncPeers.add(payload.sourceId)
+              if (!isMiniWindowContext() && payload.kind === 'hello' && tauri?.event?.emit) {
+                void tauri.event.emit(STORE_SYNC_PEER_EVENT, {
+                  sourceId: storeSyncSourceId,
+                  open: true,
+                  kind: 'ack'
+                })
               }
-            })
-          })
-          .then((unlisten: () => void) => {
-            cleanup = unlisten
-          })
+            } else {
+              activeStoreSyncPeers.delete(payload.sourceId)
+            }
+          }
+        )
       }
-      return () => cleanup()
+      if (isMiniWindowContext() && tauri?.event?.emit) {
+        await tauri.event.emit(STORE_SYNC_PEER_EVENT, {
+          sourceId: storeSyncSourceId,
+          open: true,
+          kind: 'hello'
+        })
+      }
     },
-    subscribe: noOpAsync,
-    unsubscribe: noOpAsync
+    unsubscribe: async () => {
+      if (isMiniWindowContext() && tauri?.event?.emit) {
+        await tauri.event.emit(STORE_SYNC_PEER_EVENT, {
+          sourceId: storeSyncSourceId,
+          open: false
+        })
+      }
+      peerListenerCleanup?.()
+      peerListenerCleanup = null
+      activeStoreSyncPeers.clear()
+    }
   },
   window: {
     setMinimumSize: noOpAsync,
     resetMinimumSize: noOpAsync
   },
   miniWindow: {
-    show: async () => {
-      if (invoke) return invoke('show_mini_window')
-    },
     hide: async () => {
+      if (isMiniWindowContext() && tauri?.event?.emit) {
+        await tauri.event.emit(STORE_SYNC_PEER_EVENT, { sourceId: storeSyncSourceId, open: false }).catch(() => {})
+      }
       if (invoke) return invoke('hide_mini_window')
     },
     close: async () => {
+      if (isMiniWindowContext() && tauri?.event?.emit) {
+        await tauri.event.emit(STORE_SYNC_PEER_EVENT, { sourceId: storeSyncSourceId, open: false }).catch(() => {})
+      }
       if (invoke) return invoke('close_mini_window')
-    },
-    toggle: async () => {
-      if (invoke) return invoke('toggle_mini_window')
     },
     setPin: async (isPinned: boolean) => {
       if (invoke) return invoke('set_mini_window_pin', { isPinned })
     },
-    onShow: (callback: () => void) => {
-      if (tauri?.event?.listen) {
-        let cleanup = createCleanup()
-        void tauri.event.listen('show-mini-window', callback).then((unlisten: () => void) => {
-          cleanup = unlisten
-        })
-        return () => cleanup()
-      }
-      return createCleanup()
-    }
+    onShow: (callback: () => void) =>
+      listenTauriEvent<unknown>('show-mini-window', () => {
+        if (isMiniWindowContext() && tauri?.event?.emit) {
+          void tauri.event
+            .emit(STORE_SYNC_PEER_EVENT, { sourceId: storeSyncSourceId, open: true, kind: 'hello' })
+            .catch(() => {})
+        }
+        callback()
+      })
   },
   config: {
     set: async (key: string, value: any, _sync?: boolean) => {
@@ -1235,29 +1451,45 @@ const api = {
         return ''
       }
       if (forceTextExtract && /\.pdf$/i.test(cached.fileName || fileId)) {
-        const { extractPdfText } = await import('@shared/utils/pdf')
-        cached.text = cached.text ?? (await extractPdfText(await readBlobAsUint8Array(cached.blob)))
-        return cached.text
+        if (cached.text === undefined) {
+          const { extractPdfText } = await import('@shared/utils/pdf')
+          const extracted = await extractPdfText(await readBlobAsUint8Array(cached.blob))
+          setCachedFileText(fileId, cached, extracted)
+        }
+        return cached.text ?? ''
       }
-      cached.text = cached.text ?? (await readBlobAsText(cached.blob))
-      return cached.text
+      if (cached.text === undefined) {
+        const text = await readBlobAsText(cached.blob)
+        setCachedFileText(fileId, cached, text)
+      }
+      return cached.text ?? ''
     },
     readExternal: async (filePath: string) => {
       const cached = await getCachedFile(filePath)
       if (!cached) return ''
-      cached.text = cached.text ?? (await readBlobAsText(cached.blob))
-      return cached.text
+      if (cached.text === undefined) {
+        const text = await readBlobAsText(cached.blob)
+        setCachedFileText(filePath, cached, text)
+      }
+      return cached.text ?? ''
     },
     get: async (filePath: string) => {
       const pending = pendingFileRegistrations.get(filePath)
       if (pending) return pending
       const cached = await getCachedFile(filePath)
       if (!cached) return null
+      // Persist temporary pasted attachments (created via createTempFile + write) into managed Data/Files
+      // with a unique attachment ID so they survive app restarts and never collide on a shared 'temp' ID.
+      if (filePath.startsWith('memory://tmp-')) {
+        const meta = await registerBlob(cached.blob, cached.fileName)
+        deleteCachedFileEntry(filePath)
+        return meta
+      }
       const meta = await registerBlob(cached.blob, cached.fileName, filePath)
       return meta
     },
     createTempFile: async (fileName: string) => {
-      const path = `memory://temp/${createId('tmp')}/${fileName}`
+      const path = `memory://${createId('tmp')}/${fileName}`
       setCachedFileEntry(path, { fileName, ext: normalizeExt(fileName), blob: new Blob([]), text: '' })
       return path
     },
@@ -1354,6 +1586,9 @@ const api = {
       }
     },
     getPathForFile: (file: File) => {
+      if (!file.name || (file.type.startsWith('image/') && !normalizeExt(file.name))) {
+        return ''
+      }
       const existing = fileObjectMap.get(file)
       if (existing) return existing
       const pseudoPath = `memory://${createId('file')}/${file.name}`
@@ -1385,9 +1620,40 @@ const api = {
         restoreProgressListeners.delete(callback)
       }
     },
+    pickBackupFile: async () => {
+      if (!invoke || runtimeCapabilities.android || previewMode) return null
+      return invoke('pick_backup_file')
+    },
+    restoreFromPath: async (filePath: string) => {
+      if (!invoke || runtimeCapabilities.android || previewMode) return undefined
+      try {
+        emitRestoreProgress({ stage: 'preparing', progress: 5, total: 100 })
+        await waitForNextFrame()
+        let password: string | null = null
+        if (filePath.toLowerCase().endsWith('.lich13backup')) {
+          const { requestBackupPassword } = await import('./components/Popups/BackupPasswordPopup')
+          password = await requestBackupPassword()
+          if (password === null) {
+            throw new DOMException('Request was aborted', 'AbortError')
+          }
+        }
+        emitRestoreProgress({ stage: 'extracting', progress: 35, total: 100 })
+        const result = await invoke('restore_backup_from_path', { path: filePath, password })
+        emitRestoreProgress({ stage: 'completed', progress: 100, total: 100 })
+        return result
+      } catch (error) {
+        emitRestoreProgress({ stage: 'completed', progress: 100, total: 100 })
+        throw error
+      }
+    },
     restore: async (filePath: string) => {
       const cached = await getCachedFile(filePath)
-      if (!cached) return ''
+      if (!cached) {
+        if (invoke && !runtimeCapabilities.android && !previewMode && filePath && !isMemoryCacheKey(filePath)) {
+          return api.backup.restoreFromPath(filePath)
+        }
+        return ''
+      }
       try {
         emitRestoreProgress({ stage: 'preparing', progress: 5, total: 100 })
         await waitForNextFrame()
@@ -1412,6 +1678,9 @@ const api = {
           return result
         }
         emitRestoreProgress({ stage: 'reading_data', progress: 70, total: 100 })
+        if (cached.blob.size > MAX_BACKUP_JSON_BYTES) {
+          throw new Error(MAX_BACKUP_SIZE_ERROR)
+        }
         const result = await readBlobAsText(cached.blob)
         emitRestoreProgress({ stage: 'completed', progress: 100, total: 100 })
         return result
@@ -1423,37 +1692,21 @@ const api = {
         deleteCachedFileEntry(`${managedAttachmentId(filePath, cached.ext)}${cached.ext}`)
       }
     },
-    backup: async (fileName: string, destinationPath?: string, skipBackupFile: boolean = false) => {
-      try {
-        const snapshot = await buildBackupSnapshot()
-        const payload = JSON.stringify(snapshot)
-        emitBackupProgress({ stage: 'compressing', progress: 84, total: 100 })
-        if (invoke) {
-          await invoke('backup_to_local_dir', {
-            fileName,
-            localBackupDir: destinationPath || null,
-            payload,
-            skipBackupFile
-          })
-          emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
-          return true
-        }
-        const blob = new Blob([payload], { type: 'application/json' })
-        downloadBlob(fileName.replace(/\.zip$/i, '.json'), blob)
-        emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
-        return true
-      } catch (error) {
-        emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
-        throw error
-      }
-    },
+    backup: async (fileName: string, destinationPath?: string, skipBackupFile: boolean = false) =>
+      writeLocalBackupArchive(fileName, destinationPath, skipBackupFile, 84),
     backupToWebdav: async (webdavConfig: AnyRecord) => {
       try {
-        const snapshot = await buildBackupSnapshot()
-        const payload = JSON.stringify(snapshot)
+        const payload = JSON.stringify(await buildBackupSnapshot())
         emitBackupProgress({ stage: 'compressing', progress: 82, total: 100 })
         const config = mapWebdavConfig(webdavConfig)
-        await invoke('webdav_backup', { payload, config })
+        const rawAttempts = Number(webdavConfig.maxUploadAttempts)
+        const maxUploadAttempts =
+          Number.isFinite(rawAttempts) && rawAttempts >= 1 ? Math.min(4, Math.floor(rawAttempts)) : undefined
+        await invoke('webdav_backup', {
+          payload,
+          config,
+          ...(maxUploadAttempts !== undefined ? { maxUploadAttempts } : {})
+        })
         emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
         return true
       } catch (error) {
@@ -1500,30 +1753,8 @@ const api = {
       const config = mapWebdavConfig(webdavConfig)
       return invoke('delete_webdav_file', { fileName, config })
     },
-    backupToLocalDir: async (fileName: string, localConfig?: AnyRecord) => {
-      try {
-        const snapshot = await buildBackupSnapshot()
-        const payload = JSON.stringify(snapshot)
-        emitBackupProgress({ stage: 'compressing', progress: 88, total: 100 })
-        if (invoke) {
-          await invoke('backup_to_local_dir', {
-            fileName,
-            localBackupDir: localConfig?.localBackupDir || null,
-            payload,
-            skipBackupFile: Boolean(localConfig?.skipBackupFile)
-          })
-          emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
-          return true
-        }
-        const blob = new Blob([payload], { type: 'application/json' })
-        downloadBlob(fileName.replace(/\.zip$/i, '.json'), blob)
-        emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
-        return true
-      } catch (error) {
-        emitBackupProgress({ stage: 'completed', progress: 100, total: 100 })
-        throw error
-      }
-    },
+    backupToLocalDir: async (fileName: string, localConfig?: AnyRecord) =>
+      writeLocalBackupArchive(fileName, localConfig?.localBackupDir, Boolean(localConfig?.skipBackupFile), 88),
     restoreFromLocalBackup: async (fileName: string, localBackupDir?: string) => {
       if (!invoke) return undefined
       try {

@@ -2,6 +2,8 @@ import { DynamicVirtualList, type DynamicVirtualListRef } from '@renderer/compon
 import { isMac } from '@renderer/config/constant'
 import { useTimer } from '@renderer/hooks/useTimer'
 import useUserTheme from '@renderer/hooks/useUserTheme'
+import { useMobileBack } from '@renderer/services/mobile/back'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { classNames } from '@renderer/utils'
 import { getLoadedTinyPinyin, loadTinyPinyin } from '@renderer/utils/pinyin'
 import { Flex } from 'antd'
@@ -21,7 +23,7 @@ import type {
   QuickPanelScrollTrigger
 } from './types'
 
-const ITEM_HEIGHT = 31
+const ITEM_HEIGHT = runtimeCapabilities.android ? 44 : 31
 
 interface Props {
   setInputText: React.Dispatch<React.SetStateAction<string>>
@@ -794,6 +796,8 @@ export const QuickPanelView: React.FC<Props> = ({ setInputText }) => {
     [index, handleItemAction]
   )
 
+  useMobileBack(runtimeCapabilities.android && ctx.isVisible, () => handleClose('esc'))
+
   return (
     <QuickPanelContainer
       $maxHeight={maxPanelHeight}
@@ -820,39 +824,41 @@ export const QuickPanelView: React.FC<Props> = ({ setInputText }) => {
         )}
         <QuickPanelFooter ref={footerRef}>
           <QuickPanelFooterTitle>{ctx.title || ''}</QuickPanelFooterTitle>
-          <QuickPanelFooterTips $footerWidth={footerWidth}>
-            <span>ESC {t('settings.quickPanel.close')}</span>
+          {!runtimeCapabilities.android && (
+            <QuickPanelFooterTips $footerWidth={footerWidth}>
+              <span>ESC {t('settings.quickPanel.close')}</span>
 
-            <Flex align="center" gap={4}>
-              <ArrowUpDown size={11} className="lucide-custom" />
-              {t('settings.quickPanel.select')}
-            </Flex>
+              <Flex align="center" gap={4}>
+                <ArrowUpDown size={11} className="lucide-custom" />
+                {t('settings.quickPanel.select')}
+              </Flex>
 
-            {footerWidth >= 500 && (
-              <>
-                <Flex align="center" gap={4}>
-                  <span style={{ color: isAssistiveKeyPressed ? 'var(--color-primary)' : 'var(--color-text-3)' }}>
-                    {ASSISTIVE_KEY}
-                  </span>
-                  + <ArrowUpDown size={11} className="lucide-custom" /> {t('settings.quickPanel.page')}
-                </Flex>
-
-                {canForwardAndBackward && (
+              {footerWidth >= 500 && (
+                <>
                   <Flex align="center" gap={4}>
                     <span style={{ color: isAssistiveKeyPressed ? 'var(--color-primary)' : 'var(--color-text-3)' }}>
                       {ASSISTIVE_KEY}
                     </span>
-                    + <ArrowLeftRight size={11} className="lucide-custom" /> {t('settings.quickPanel.back')}/
-                    {t('settings.quickPanel.forward')}
+                    + <ArrowUpDown size={11} className="lucide-custom" /> {t('settings.quickPanel.page')}
                   </Flex>
-                )}
-              </>
-            )}
 
-            <Flex align="center" gap={4}>
-              <CornerDownLeft size={11} className="lucide-custom" /> {t('settings.quickPanel.confirm')}
-            </Flex>
-          </QuickPanelFooterTips>
+                  {canForwardAndBackward && (
+                    <Flex align="center" gap={4}>
+                      <span style={{ color: isAssistiveKeyPressed ? 'var(--color-primary)' : 'var(--color-text-3)' }}>
+                        {ASSISTIVE_KEY}
+                      </span>
+                      + <ArrowLeftRight size={11} className="lucide-custom" /> {t('settings.quickPanel.back')}/
+                      {t('settings.quickPanel.forward')}
+                    </Flex>
+                  )}
+                </>
+              )}
+
+              <Flex align="center" gap={4}>
+                <CornerDownLeft size={11} className="lucide-custom" /> {t('settings.quickPanel.confirm')}
+              </Flex>
+            </QuickPanelFooterTips>
+          )}
         </QuickPanelFooter>
       </QuickPanelBody>
     </QuickPanelContainer>
@@ -921,6 +927,11 @@ const QuickPanelBody = styled.div`
     body[theme-mode='dark'] & {
       background-color: rgba(40, 40, 40, 0.4);
     }
+
+    html[data-runtime='android'] & {
+      background-color: var(--color-background);
+      backdrop-filter: none;
+    }
   }
 
   ::-webkit-scrollbar {
@@ -964,6 +975,10 @@ const QuickPanelFooterTitle = styled.div`
 
 const QuickPanelItem = styled.div`
   height: 30px;
+  html[data-runtime='android'] & {
+    height: 44px;
+    padding: 8px 10px;
+  }
   display: flex;
   align-items: center;
   gap: 12px;

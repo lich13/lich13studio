@@ -29,17 +29,22 @@ const MessageAttachments: FC<Props> = ({ block }) => {
 
   useEffect(() => {
     let cancelled = false
+    let acquired = false
+    const file = block.file
 
-    if (!block.file) {
+    if (!file) {
       setPreviewUrl('')
       return
     }
 
-    void FileManager.resolvePreviewUrl(block.file)
+    void FileManager.resolvePreviewUrl(file)
       .then((src) => {
-        if (!cancelled) {
-          setPreviewUrl(src)
+        if (cancelled) {
+          if (src) FileManager.releasePreviewUrl(file)
+          return
         }
+        acquired = Boolean(src)
+        setPreviewUrl(src)
       })
       .catch(() => {
         if (!cancelled) {
@@ -49,6 +54,9 @@ const MessageAttachments: FC<Props> = ({ block }) => {
 
     return () => {
       cancelled = true
+      if (acquired) {
+        FileManager.releasePreviewUrl(file)
+      }
     }
   }, [block.file])
 

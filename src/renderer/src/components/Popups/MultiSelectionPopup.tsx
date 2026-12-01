@@ -82,6 +82,9 @@ const Container = styled.div`
   justify-content: center;
   align-items: center;
   padding: 16px;
+  html[data-runtime='android'] & {
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
 `
 
 const ActionBar = styled.div`
@@ -94,6 +97,12 @@ const ActionBar = styled.div`
   box-shadow: 0px 2px 8px 0px rgb(128 128 128 / 20%);
   border: 0.5px solid var(--color-border);
   gap: 16px;
+  html[data-runtime='android'] & {
+    width: 100%;
+    max-width: 100%;
+    padding: 6px 10px;
+    gap: 8px;
+  }
 `
 
 const ActionButtons = styled.div`

@@ -5,6 +5,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.accessibilityservice.AccessibilityServiceInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -79,6 +82,10 @@ class MobileSmokeTest {
         }
         return checkNotNull(current) { "No resumed main activity" }
     }
+    private fun pressBack() {
+        val current = activity()
+        instrumentation.runOnMainSync { current.onBackPressedDispatcher.onBackPressed() }
+    }
     private fun allowNotification(node: AccessibilityNodeInfo?): Boolean {
         if (node == null) return false
         if (node.viewIdResourceName?.endsWith(":id/permission_allow_button") == true) {
@@ -130,6 +137,49 @@ class MobileSmokeTest {
         waitFor("input blur delivered") { js("document.querySelector($selector)?.dataset.blurred === 'true'") == true }
     }
 
+    private fun dispatchWebSwipe(startXRatio: Float, endXRatio: Float, yRatio: Float = 0.45f) {
+        var startX = 0f
+        var endX = 0f
+        var y = 0f
+        instrumentation.runOnMainSync {
+            val web = checkNotNull(MainActivity.web.get()) { "WebView not attached" }
+            startX = web.width * startXRatio
+            endX = web.width * endXRatio
+            y = web.height * yRatio
+        }
+        val downTime = SystemClock.uptimeMillis()
+        instrumentation.runOnMainSync {
+            val web = checkNotNull(MainActivity.web.get()) { "WebView not attached" }
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, startX, y, 0)
+            down.source = InputDevice.SOURCE_TOUCHSCREEN
+            web.dispatchTouchEvent(down)
+            down.recycle()
+        }
+        val steps = 8
+        for (i in 1..steps) {
+            Thread.sleep(16)
+            val fraction = i.toFloat() / steps
+            val x = startX + (endX - startX) * fraction
+            val eventTime = SystemClock.uptimeMillis()
+            instrumentation.runOnMainSync {
+                val web = checkNotNull(MainActivity.web.get()) { "WebView not attached" }
+                val move = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_MOVE, x, y, 0)
+                move.source = InputDevice.SOURCE_TOUCHSCREEN
+                web.dispatchTouchEvent(move)
+                move.recycle()
+            }
+        }
+        Thread.sleep(16)
+        val upTime = SystemClock.uptimeMillis()
+        instrumentation.runOnMainSync {
+            val web = checkNotNull(MainActivity.web.get()) { "WebView not attached" }
+            val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, endX, y, 0)
+            up.source = InputDevice.SOURCE_TOUCHSCREEN
+            web.dispatchTouchEvent(up)
+            up.recycle()
+        }
+    }
+
     @Test fun providerSettingsKeepCredentialsPrivate() {
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         waitFor("renderer ready") { js("!!document.querySelector('button.ant-btn-text') || !!document.querySelector('#home-page')") == true }
@@ -137,7 +187,10 @@ class MobileSmokeTest {
             js("document.querySelector('button.ant-btn-text').click()")
         }
         waitFor("home after onboarding") { js("!!document.querySelector('#home-page')") == true }
+        waitFor("3-tab bottom navigation") { js("document.querySelectorAll('nav.mobile-navigation button').length") == 3 }
         js("document.querySelector('nav.mobile-navigation button:last-child').click()")
+        waitFor("settings index") { js("!!document.querySelector('[data-settings-entry=\"provider\"]')") == true }
+        js("document.querySelector('[data-settings-entry=\"provider\"]').click()")
         waitFor("provider settings") { js("location.hash.endsWith('/settings/provider')") == true }
         waitFor("add provider button") {
             js("Array.from(document.querySelectorAll('#content-container button')).some(button => button.querySelector('svg.lucide-plus'))") == true
@@ -163,6 +216,14 @@ class MobileSmokeTest {
         assertFalse(vault.readText().contains("ci-only-model-key"))
         assertEquals(true, js("document.documentElement.dataset.runtime === 'android'"))
         assertEquals(true, js("document.documentElement.scrollWidth <= innerWidth + 1"))
+        // Unwind provider detail -> provider list -> settings index -> History tab -> Chat tab
+        pressBack()
+        waitFor("provider list after detail back") { js("!document.querySelector('input[name=apiHost]')") == true }
+        pressBack()
+        waitFor("settings index after back") { js("!!document.querySelector('[data-settings-entry=\"provider\"]')") == true }
+        js("document.querySelector('nav.mobile-navigation button:nth-child(2)').click()")
+        waitFor("history tab") { js("location.hash.endsWith('/history')") == true }
+        assertEquals(true, js("document.documentElement.scrollWidth <= innerWidth + 1"))
         js("document.querySelector('nav.mobile-navigation button:first-child').click()")
         waitFor("return to home") { js("!!document.querySelector('#home-page')") == true }
         verifyNotificationPermission()
@@ -171,56 +232,57 @@ class MobileSmokeTest {
     @Test fun nativeModelAndProviderSelectorsRemainStable() {
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         waitFor("home after selector test start") { js("!!document.querySelector('#home-page')") == true }
-        waitFor("native model and provider selectors") {
-            js("document.querySelectorAll('.model-provider-fields select').length") == 2
+        waitFor("mobile model picker trigger") {
+            js("!!document.querySelector('[data-testid=\"mobile-model-trigger\"]')") == true
+        }
+        js("document.querySelector('[data-testid=\"mobile-model-trigger\"]').click()")
+        waitFor("mobile model picker sheet") {
+            js("!!document.querySelector('[data-testid=\"mobile-model-picker-sheet\"]')") == true
         }
 
-        val modelSelector = "document.querySelectorAll('.model-provider-fields select')[0]"
-        val providerSelector = "document.querySelectorAll('.model-provider-fields select')[1]"
-        assertEquals("select", js("$modelSelector.tagName").toString().lowercase())
-        assertEquals("select", js("$providerSelector.tagName").toString().lowercase())
-        assertEquals(true, js("$modelSelector.options.length > 1"))
-        assertEquals(true, js("$modelSelector.closest('.model-provider-fields').getBoundingClientRect().width > 0"))
-
-        // Keep a node reference while React commits the controlled selection. The native
-        // control must survive the redraw instead of closing an Android system picker.
-        js("window.__nativeModelSelector=$modelSelector; window.__nativeProviderSelector=$providerSelector")
+        // Select an OpenAI model via bottom sheet, then bind Android CI provider
         assertEquals(true, js("""
             (() => {
-              const select=$modelSelector;
-              const candidates=Array.from(select.options).filter(option => !option.disabled && option.value && JSON.parse(option.value)[0] === 'openai');
-              const next=candidates.find(option => option.value !== select.value) || candidates[0];
-              if (!next) return false;
-              window.__expectedModel=next.value;
-              select.value=next.value;
-              select.dispatchEvent(new Event('change', {bubbles:true}));
+              const btn = Array.from(document.querySelectorAll('[data-testid="mobile-model-options"] button[data-model-key]'))
+                .find(el => !el.disabled && JSON.parse(el.dataset.modelKey)[0] === 'openai');
+              if (!btn) return false;
+              window.__expectedModel = JSON.parse(btn.dataset.modelKey)[1];
+              btn.click();
               return true;
             })()
         """.trimIndent()))
-        waitFor("model selection commit") {
-            js("$modelSelector.value === window.__expectedModel && $modelSelector.title === JSON.parse(window.__expectedModel)[1]") == true
+        waitFor("provider chip available for selected model") {
+            js("Array.from(document.querySelectorAll('[data-testid=\"mobile-provider-options\"] button')).some(el => !el.disabled && el.textContent.includes('Android CI provider'))") == true
         }
-        // Ordinary provider creation does not select a chat model. Providers become
-        // available after choosing a model from the fixture provider's platform.
-        waitFor("provider available for selected model") { js("$providerSelector.options.length > 1 && !$providerSelector.disabled") == true }
         assertEquals(true, js("""
             (() => {
-              const select=$providerSelector;
-              const next=Array.from(select.options).find(option => !option.disabled && option.value && option.textContent === 'Android CI provider');
-              if (!next) return false;
-              window.__expectedProvider=next.value;
-              select.value=next.value;
-              select.dispatchEvent(new Event('change', {bubbles:true}));
+              const chip = Array.from(document.querySelectorAll('[data-testid="mobile-provider-options"] button'))
+                .find(el => !el.disabled && el.textContent.includes('Android CI provider'));
+              if (!chip) return false;
+              chip.click();
               return true;
             })()
         """.trimIndent()))
-        waitFor("provider selection commit") {
-            js("$providerSelector.value === window.__expectedProvider && $providerSelector.title === 'Android CI provider'") == true
+        waitFor("provider selection persisted without issue") {
+            js("!document.querySelector('[data-testid=\"mobile-model-picker-issue\"]') && document.querySelector('[data-testid=\"mobile-provider-options\"] button[aria-pressed=\"true\"]')?.textContent?.includes('Android CI provider')") == true
         }
-        assertEquals(true, js("window.__nativeModelSelector === $modelSelector"))
-        assertEquals(true, js("window.__nativeProviderSelector === $providerSelector"))
+        pressBack()
+        waitFor("model picker sheet dismissed by back") {
+            js("!document.querySelector('[data-testid=\"mobile-model-picker-sheet\"]')") == true
+        }
         assertEquals(true, js("document.documentElement.scrollWidth <= innerWidth + 1"))
-        js("delete window.__nativeModelSelector; delete window.__nativeProviderSelector; delete window.__expectedModel; delete window.__expectedProvider")
+        js("delete window.__expectedModel")
+
+        // Real mid-screen right swipe opens the left Topics & Assistants drawer without conflicting with edge back
+        dispatchWebSwipe(0.25f, 0.80f, 0.45f)
+        waitFor("mobile drawer opened by touch swipe") {
+            js("!!document.querySelector('[data-testid=\"assistants-mobile-drawer\"]')") == true
+        }
+        assertEquals(true, js("document.documentElement.scrollWidth <= innerWidth + 1"))
+        pressBack()
+        waitFor("mobile drawer dismissed by back") {
+            js("!document.querySelector('[data-testid=\"assistants-mobile-drawer\"]')") == true
+        }
     }
 
     /** Run in a second instrumentation process after force-stopping the first. */

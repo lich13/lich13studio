@@ -293,4 +293,45 @@ describe('223 global chat request mode', () => {
     expect(secondRestore.assistants.assistants[0].settings.streamOutput).toBeUndefined()
     expect(secondRestore.assistants.defaultAssistant.settings.streamOutput).toBeUndefined()
   })
+
+  it('idempotently strips retired v223 inner keys and normalizes removed UI locales to zh-CN', () => {
+    const state: any = {
+      ...fixture(223),
+      settings: {
+        chatRequestMode: 'stream',
+        language: 'en-US',
+        apiServer: { enabled: false, apiKey: 'cs-sk-legacy' },
+        targetLanguage: 'en-us',
+        proxyMode: 'system',
+        enableDeveloperMode: true,
+        minAppRegion: 'auto'
+      },
+      shortcuts: {
+        shortcuts: [
+          { key: 'new_topic', shortcut: ['CommandOrControl', 'N'], editable: true, enabled: true, system: false },
+          { key: 'selection_assistant_toggle', shortcut: [], editable: true, enabled: false, system: true },
+          { key: 'selection_assistant_select_text', shortcut: [], editable: true, enabled: false, system: true }
+        ]
+      },
+      inputTools: {
+        toolOrder: { visible: ['attachment'], hidden: [] },
+        sessionToolOrder: { visible: ['create_session'], hidden: [] }
+      }
+    }
+    state.llm.translateModel = { id: 'gpt-test', provider: 'new' }
+
+    const first = decode(sanitizePersistedState(encode(state)))
+    const second = decode(sanitizePersistedState(encode(first)))
+
+    expect(first).toEqual(second)
+    expect(first.settings.language).toBe('zh-CN')
+    expect(first.settings.apiServer).toBeUndefined()
+    expect(first.settings.targetLanguage).toBeUndefined()
+    expect(first.settings.proxyMode).toBeUndefined()
+    expect(first.settings.enableDeveloperMode).toBeUndefined()
+    expect(first.settings.minAppRegion).toBeUndefined()
+    expect(first.llm.translateModel).toBeUndefined()
+    expect(first.shortcuts.shortcuts.map((s: any) => s.key)).toEqual(['new_topic'])
+    expect(first.inputTools.sessionToolOrder).toBeUndefined()
+  })
 })

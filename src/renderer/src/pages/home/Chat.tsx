@@ -2,30 +2,32 @@ import { loggerService } from '@logger'
 import type { ContentSearchRef } from '@renderer/components/ContentSearch'
 import { ContentSearch } from '@renderer/components/ContentSearch'
 import { HStack } from '@renderer/components/Layout'
+import { useHorizontalSwipeGesture } from '@renderer/components/mobile'
 import MultiSelectActionPopup from '@renderer/components/Popups/MultiSelectionPopup'
 import PromptPopup from '@renderer/components/Popups/PromptPopup'
 import { QuickPanelProvider } from '@renderer/components/QuickPanel'
 import { TopView } from '@renderer/components/TopView'
 import { isEmbeddingModel, isRerankModel } from '@renderer/config/models'
 import { useAssistant } from '@renderer/hooks/useAssistant'
-import { useChatContext } from '@renderer/hooks/useChatContext'
-import { useNavbarPosition, useSettings } from '@renderer/hooks/useSettings'
+import { useIsMultiSelectMode, useMultiSelectActions } from '@renderer/hooks/useChatContext'
+import { useNavbarPosition, useSetting } from '@renderer/hooks/useSettings'
 import { useShortcut } from '@renderer/hooks/useShortcuts'
 import { useShowTopics } from '@renderer/hooks/useStore'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
+import { useMobileBack } from '@renderer/services/mobile/back'
 import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { Assistant, Model, Topic } from '@renderer/types'
 import { classNames } from '@renderer/utils'
 import { Flex } from 'antd'
 import debounce from 'lodash/debounce'
-import { AnimatePresence, motion } from 'motion/react'
 import type { FC } from 'react'
 import React, { useState } from 'react'
 import { useHotkeys } from 'react-hotkeys-hook'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
 
+import AssistantsDrawer from './components/AssistantsDrawer'
 import ChatNavbar from './components/ChatNavBar'
 import Inputbar from './Inputbar/Inputbar'
 import ChatNavigation from './Messages/ChatNavigation'
@@ -45,9 +47,13 @@ interface Props {
 const Chat: FC<Props> = (props) => {
   const { assistant, updateAssistant, updateTopic } = useAssistant(props.assistant.id)
   const { t } = useTranslation()
-  const { topicPosition, messageStyle, messageNavigation, showPrompt } = useSettings()
+  const topicPosition = useSetting('topicPosition')
+  const messageStyle = useSetting('messageStyle')
+  const messageNavigation = useSetting('messageNavigation')
+  const showPrompt = useSetting('showPrompt')
   const { showTopics } = useShowTopics()
-  const { isMultiSelectMode } = useChatContext(props.activeTopic)
+  const isMultiSelectMode = useIsMultiSelectMode()
+  const { toggleMultiSelectMode } = useMultiSelectActions()
   const { isTopNavbar } = useNavbarPosition()
 
   const mainRef = React.useRef<HTMLDivElement>(null)
@@ -55,6 +61,34 @@ const Chat: FC<Props> = (props) => {
   const [filterIncludeUser, setFilterIncludeUser] = useState(false)
 
   const { setTimeoutTimer } = useTimer()
+
+  useMobileBack(runtimeCapabilities.android && isMultiSelectMode, () => toggleMultiSelectMode(false))
+
+  useHorizontalSwipeGesture(mainRef, {
+    enabled: runtimeCapabilities.android && !isMultiSelectMode,
+    direction: 'right',
+    respectSystemEdges: true,
+    maxDistance: 260,
+    thresholdRatio: 0.3,
+    onComplete: () => {
+      if (TopView.hasOpenOverlay() || document.querySelector('[data-mobile-sheet="true"]')) return
+      void AssistantsDrawer.show({
+        activeAssistant: props.assistant,
+        setActiveAssistant: props.setActiveAssistant,
+        activeTopic: props.activeTopic,
+        setActiveTopic: props.setActiveTopic
+      })
+    }
+  })
+
+  const handleOpenSearchInChat = React.useCallback(() => {
+    try {
+      const selectedText = window.getSelection()?.toString().trim()
+      contentSearchRef.current?.enable(selectedText)
+    } catch (error) {
+      logger.error('Error enabling content search:', error as Error)
+    }
+  }, [])
 
   useHotkeys('esc', (event) => {
     if (!TopView.hasOpenOverlay() && contentSearchRef.current?.disable()) {
@@ -197,6 +231,7 @@ const Chat: FC<Props> = (props) => {
                 activeTopic={props.activeTopic}
                 setActiveTopic={props.setActiveTopic}
                 setActiveAssistant={props.setActiveAssistant}
+                onSearchInChat={handleOpenSearchInChat}
                 position="left"
               />
               <div
@@ -221,7 +256,9 @@ const Chat: FC<Props> = (props) => {
                   includeUser={filterIncludeUser}
                   onIncludeUserChange={userOutlinedItemClickHandler}
                 />
-                {messageNavigation === 'buttons' && <ChatNavigation containerId="messages" />}
+                {!runtimeCapabilities.android && messageNavigation === 'buttons' && (
+                  <ChatNavigation containerId="messages" />
+                )}
                 <Inputbar
                   key={props.activeTopic.id}
                   assistant={assistant}
@@ -233,31 +270,27 @@ const Chat: FC<Props> = (props) => {
             </QuickPanelProvider>
           </Main>
         </div>
-        <AnimatePresence initial={false}>
-          {!runtimeCapabilities.android && topicPosition === 'right' && showTopics && (
-            <motion.div
-              key="right-tabs"
-              initial={{ width: 0, opacity: 0 }}
-              animate={{ width: 'var(--assistants-width)', opacity: 1 }}
-              exit={{ width: 0, opacity: 0 }}
-              transition={{ duration: 0.3, ease: 'easeInOut' }}
-              style={{
-                overflow: 'hidden'
-              }}>
-              <Tabs
-                activeAssistant={assistant}
-                activeTopic={props.activeTopic}
-                setActiveAssistant={props.setActiveAssistant}
-                setActiveTopic={props.setActiveTopic}
-                position="right"
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {!runtimeCapabilities.android && topicPosition === 'right' && showTopics && (
+          <RightTabsContainer>
+            <Tabs
+              activeAssistant={assistant}
+              activeTopic={props.activeTopic}
+              setActiveAssistant={props.setActiveAssistant}
+              setActiveTopic={props.setActiveTopic}
+              position="right"
+            />
+          </RightTabsContainer>
+        )}
       </HStack>
     </Container>
   )
 }
+
+const RightTabsContainer = styled.div`
+  width: var(--assistants-width);
+  flex-shrink: 0;
+  overflow: hidden;
+`
 
 const Container = styled.div`
   display: flex;

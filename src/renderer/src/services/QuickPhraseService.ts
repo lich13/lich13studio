@@ -28,17 +28,8 @@ export class QuickPhraseService {
   }
 
   static async add(data: Pick<QuickPhrase, 'title' | 'content'>): Promise<QuickPhrase> {
+    await QuickPhraseService.init()
     const now = Date.now()
-    const phrases = await this.getAll()
-
-    await Promise.all(
-      phrases.map((phrase) =>
-        db.quick_phrases.update(phrase.id, {
-          order: (phrase.order ?? 0) + 1
-        })
-      )
-    )
-
     const phrase: QuickPhrase = {
       id: crypto.randomUUID(),
       title: data.title,
@@ -48,7 +39,15 @@ export class QuickPhraseService {
       order: 0
     }
 
-    await db.quick_phrases.add(phrase)
+    await db.transaction('rw', db.quick_phrases, async () => {
+      const existing = await db.quick_phrases.toArray()
+      const shifted = existing.map((item) => ({
+        ...item,
+        order: (item.order ?? 0) + 1
+      }))
+      await db.quick_phrases.bulkPut([...shifted, phrase])
+    })
+
     return phrase
   }
 
@@ -61,28 +60,32 @@ export class QuickPhraseService {
   }
 
   static async delete(id: string): Promise<void> {
-    await db.quick_phrases.delete(id)
-    const phrases = await this.getAll()
-    await Promise.all(
-      phrases.map((phrase, index) =>
-        db.quick_phrases.update(phrase.id, {
-          order: phrases.length - 1 - index
-        })
-      )
-    )
+    await QuickPhraseService.init()
+    await db.transaction('rw', db.quick_phrases, async () => {
+      await db.quick_phrases.delete(id)
+      const remaining = (await db.quick_phrases.toArray()).sort((a, b) => (b.order ?? 0) - (a.order ?? 0))
+      if (remaining.length > 0) {
+        const reordered = remaining.map((phrase, index) => ({
+          ...phrase,
+          order: remaining.length - 1 - index
+        }))
+        await db.quick_phrases.bulkPut(reordered)
+      }
+    })
   }
 
   static async updateOrder(phrases: QuickPhrase[]): Promise<void> {
+    if (phrases.length === 0) return
     const now = Date.now()
     await QuickPhraseService.init()
-    await Promise.all(
-      phrases.map((phrase, index) =>
-        db.quick_phrases.update(phrase.id, {
-          order: phrases.length - 1 - index,
-          updatedAt: now
-        })
-      )
-    )
+    await db.transaction('rw', db.quick_phrases, async () => {
+      const reordered = phrases.map((phrase, index) => ({
+        ...phrase,
+        order: phrases.length - 1 - index,
+        updatedAt: now
+      }))
+      await db.quick_phrases.bulkPut(reordered)
+    })
   }
 }
 

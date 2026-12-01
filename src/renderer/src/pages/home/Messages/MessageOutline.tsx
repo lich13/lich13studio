@@ -144,7 +144,11 @@ const MessageOutline: FC<MessageOutlineProps> = ({ message }) => {
     const parent = messageOutlineContainerRef.current?.parentElement
     const messageContentContainer = parent?.querySelector('.message-content-container')
     if (messageContentContainer) {
-      const headingElement = messageContentContainer.querySelector<HTMLElement>(`#${id}`)
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(id)
+          : id.replace(/([^\w-])/g, '\\$1')
+      const headingElement = messageContentContainer.querySelector<HTMLElement>(`#${escapedId}`)
       if (headingElement) {
         const scrollBlock = ['horizontal', 'grid'].includes(message.multiModelMessageStyle ?? '') ? 'nearest' : 'start'
         scrollIntoView(headingElement, { behavior: 'smooth', block: scrollBlock, container: 'nearest' })

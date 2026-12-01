@@ -29,6 +29,7 @@ const SendMessageButton: FC<Props> = ({ disabled, sendMessage, isLoading = false
   if (isLoading) {
     return (
       <ActionIconButton
+        className="send-message-button"
         onClick={pauseMessage}
         onKeyDown={handleKeyDown}
         aria-label={t('chat.input.pause')}
@@ -48,7 +49,7 @@ const SendMessageButton: FC<Props> = ({ disabled, sendMessage, isLoading = false
       aria-disabled={disabled}
       disabled={disabled}
       title={t('chat.input.send')}
-      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-none p-0 transition-all duration-150"
+      className="send-message-button flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-none p-0 transition-all duration-150"
       style={{
         cursor: disabled ? 'not-allowed' : 'pointer',
         backgroundColor: disabled ? 'var(--color-background-mute)' : 'var(--color-primary)',

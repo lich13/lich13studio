@@ -8,19 +8,47 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(any(target_os = "android", test))]
+use std::time::Instant;
 #[cfg(target_os = "android")]
 use tauri::{Emitter, Window};
 use tokio::sync::Notify;
 
 pub const MICROBATCH_MAX_BYTES: usize = 16 * 1024;
 pub const MICROBATCH_WINDOW: Duration = Duration::from_millis(4);
+#[cfg(any(target_os = "android", test))]
+const STALE_TERMINAL_DELIVERY_TTL: Duration = Duration::from_secs(300);
+#[cfg(any(target_os = "android", test))]
+const STALE_IDLE_DELIVERY_TTL: Duration = Duration::from_secs(1800);
 
-#[derive(Default)]
 struct Pending {
     #[cfg(any(target_os = "android", test))]
     next: u64,
     bytes: usize,
     events: VecDeque<NativeHttpChunkEvent>,
+    #[cfg(any(target_os = "android", test))]
+    last_activity: Instant,
+    #[cfg(any(target_os = "android", test))]
+    terminal_enqueued: bool,
+    #[cfg(any(target_os = "android", test))]
+    closed: bool,
+}
+#[cfg_attr(not(any(target_os = "android", test)), allow(clippy::derivable_impls))]
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            #[cfg(any(target_os = "android", test))]
+            next: 0,
+            bytes: 0,
+            events: VecDeque::new(),
+            #[cfg(any(target_os = "android", test))]
+            last_activity: Instant::now(),
+            #[cfg(any(target_os = "android", test))]
+            terminal_enqueued: false,
+            #[cfg(any(target_os = "android", test))]
+            closed: false,
+        }
+    }
 }
 #[derive(Default)]
 struct Delivery {
@@ -37,11 +65,54 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 #[cfg(any(target_os = "android", test))]
+fn sweep_stale_deliveries_in_map(
+    deliveries_map: &Mutex<HashMap<Arc<str>, Arc<Delivery>>>,
+    now: Instant,
+    terminal_ttl: Duration,
+    idle_ttl: Duration,
+) -> usize {
+    let mut map = lock_unpoisoned(deliveries_map);
+    let mut stale_entries = Vec::new();
+    map.retain(|_, delivery| {
+        let mut pending = lock_unpoisoned(&delivery.pending);
+        let age = now.saturating_duration_since(pending.last_activity);
+        let expired = if pending.terminal_enqueued {
+            age >= terminal_ttl
+        } else {
+            age >= idle_ttl
+        };
+        if expired {
+            pending.closed = true;
+            drop(pending);
+            stale_entries.push(delivery.clone());
+            false
+        } else {
+            true
+        }
+    });
+    drop(map);
+    let evicted = stale_entries.len();
+    for entry in stale_entries {
+        entry.consumed.notify_waiters();
+    }
+    evicted
+}
+#[cfg(any(target_os = "android", test))]
 pub fn register(id: &str) {
+    sweep_stale_deliveries_in_map(
+        deliveries(),
+        Instant::now(),
+        STALE_TERMINAL_DELIVERY_TTL,
+        STALE_IDLE_DELIVERY_TTL,
+    );
     lock_unpoisoned(deliveries()).insert(Arc::from(id), Arc::new(Delivery::default()));
 }
 pub fn remove(id: &str) {
     if let Some(entry) = lock_unpoisoned(deliveries()).remove(id) {
+        #[cfg(any(target_os = "android", test))]
+        {
+            lock_unpoisoned(&entry.pending).closed = true;
+        }
         entry.consumed.notify_waiters();
     }
 }
@@ -51,6 +122,10 @@ fn clear_entries(map: &Mutex<HashMap<Arc<str>, Arc<Delivery>>>) {
         .map(|(_, entry)| entry)
         .collect();
     for entry in entries {
+        #[cfg(any(target_os = "android", test))]
+        {
+            lock_unpoisoned(&entry.pending).closed = true;
+        }
         entry.consumed.notify_waiters();
     }
 }
@@ -203,6 +278,9 @@ impl Delivery {
             notified.as_mut().enable();
             {
                 let mut pending = lock_unpoisoned(&self.pending);
+                if pending.closed {
+                    return None;
+                }
                 if (abort.is_aborted() && event.done)
                     || pending.events.is_empty()
                     || (pending.bytes + event.chunk.len() <= 256 * 1024
@@ -211,6 +289,10 @@ impl Delivery {
                     pending.next += 1;
                     event.sequence = Some(pending.next);
                     pending.bytes += event.chunk.len();
+                    pending.last_activity = Instant::now();
+                    if event.done {
+                        pending.terminal_enqueued = true;
+                    }
                     pending.events.push_back(event.clone());
                     return Some(event);
                 }
@@ -243,6 +325,10 @@ pub fn acknowledge_http_chunks(request_id: String, sequence: u64) {
         .cloned();
     if let Some(entry) = entry {
         let mut pending = lock_unpoisoned(&entry.pending);
+        #[cfg(any(target_os = "android", test))]
+        {
+            pending.last_activity = Instant::now();
+        }
         let mut terminal = false;
         while let Some(front) = pending.events.front() {
             if front.sequence.is_some_and(|seq| seq <= sequence) {
@@ -267,11 +353,13 @@ pub fn replay_http_chunks(request_id: String) -> Vec<NativeHttpChunkEvent> {
     lock_unpoisoned(deliveries())
         .get(request_id.as_str())
         .map(|entry| {
-            lock_unpoisoned(&entry.pending)
-                .events
-                .iter()
-                .cloned()
-                .collect()
+            #[cfg_attr(not(any(target_os = "android", test)), allow(unused_mut))]
+            let mut pending = lock_unpoisoned(&entry.pending);
+            #[cfg(any(target_os = "android", test))]
+            {
+                pending.last_activity = Instant::now();
+            }
+            pending.events.iter().cloned().collect()
         })
         .unwrap_or_default()
 }
@@ -492,5 +580,152 @@ mod tests {
             cancelled_events[0].2.as_deref(),
             Some("Request was aborted")
         );
+    }
+
+    #[tokio::test]
+    async fn stale_completed_and_idle_deliveries_are_reaped_while_active_replay_stays() {
+        let map: Mutex<HashMap<Arc<str>, Arc<Delivery>>> = Mutex::new(HashMap::new());
+        let stale_done_id = "stale-done-test";
+        let active_id = "active-replay-test";
+        let stale_delivery = Arc::new(Delivery::default());
+        let active_delivery = Arc::new(Delivery::default());
+        map.lock()
+            .unwrap()
+            .insert(Arc::from(stale_done_id), stale_delivery.clone());
+        map.lock()
+            .unwrap()
+            .insert(Arc::from(active_id), active_delivery.clone());
+        let abort = HttpAbortHandle::new();
+
+        stale_delivery
+            .enqueue(event(stale_done_id, 64, true), &abort)
+            .await
+            .unwrap();
+        active_delivery
+            .enqueue(event(active_id, 64, false), &abort)
+            .await
+            .unwrap();
+
+        let future_after_terminal_ttl = Instant::now() + Duration::from_secs(400);
+        let evicted = sweep_stale_deliveries_in_map(
+            &map,
+            future_after_terminal_ttl,
+            Duration::from_secs(300),
+            Duration::from_secs(1800),
+        );
+        assert_eq!(evicted, 1);
+        assert!(!map.lock().unwrap().contains_key(stale_done_id));
+        assert!(map.lock().unwrap().contains_key(active_id));
+
+        let future_after_idle_ttl = Instant::now() + Duration::from_secs(2000);
+        let evicted_idle = sweep_stale_deliveries_in_map(
+            &map,
+            future_after_idle_ttl,
+            Duration::from_secs(300),
+            Duration::from_secs(1800),
+        );
+        assert_eq!(evicted_idle, 1);
+        assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn evicting_or_removing_a_full_delivery_unblocks_blocked_producer_with_none() {
+        // 1. Stale-sweep eviction unblocks a producer stuck on a full queue
+        let map: Mutex<HashMap<Arc<str>, Arc<Delivery>>> = Mutex::new(HashMap::new());
+        let sweep_id = "evict-blocked-producer";
+        let delivery = Arc::new(Delivery::default());
+        map.lock()
+            .unwrap()
+            .insert(Arc::from(sweep_id), delivery.clone());
+        let abort = Arc::new(HttpAbortHandle::new());
+
+        for _ in 0..128 {
+            delivery
+                .enqueue(event(sweep_id, 1, false), &abort)
+                .await
+                .unwrap();
+        }
+        let blocked_producer = {
+            let delivery = delivery.clone();
+            let abort = abort.clone();
+            tokio::spawn(async move { delivery.enqueue(event(sweep_id, 1, false), &abort).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!blocked_producer.is_finished());
+
+        let evicted = sweep_stale_deliveries_in_map(
+            &map,
+            Instant::now() + Duration::from_secs(2000),
+            Duration::from_secs(300),
+            Duration::from_secs(1800),
+        );
+        assert_eq!(evicted, 1);
+        let result = tokio::time::timeout(Duration::from_millis(200), blocked_producer)
+            .await
+            .expect("evicted full delivery must wake blocked producer")
+            .unwrap();
+        assert!(result.is_none());
+        assert!(delivery
+            .enqueue(event(sweep_id, 0, true), &abort)
+            .await
+            .is_none());
+
+        // 2. remove() unblocks a producer stuck on a full registered delivery
+        let remove_id = "remove-blocked-producer";
+        register(remove_id);
+        let registered = lock_unpoisoned(deliveries())[remove_id].clone();
+        for _ in 0..128 {
+            registered
+                .enqueue(event(remove_id, 1, false), &abort)
+                .await
+                .unwrap();
+        }
+        let blocked_remove = {
+            let registered = registered.clone();
+            let abort = abort.clone();
+            tokio::spawn(
+                async move { registered.enqueue(event(remove_id, 1, false), &abort).await },
+            )
+        };
+        tokio::task::yield_now().await;
+        assert!(!blocked_remove.is_finished());
+        remove(remove_id);
+        let removed_result = tokio::time::timeout(Duration::from_millis(200), blocked_remove)
+            .await
+            .expect("remove() on full delivery must wake blocked producer")
+            .unwrap();
+        assert!(removed_result.is_none());
+
+        // 3. clear_entries() unblocks a producer stuck on a full delivery
+        let clear_map: Mutex<HashMap<Arc<str>, Arc<Delivery>>> = Mutex::new(HashMap::new());
+        let clear_id = "clear-blocked-producer";
+        let clear_delivery = Arc::new(Delivery::default());
+        clear_map
+            .lock()
+            .unwrap()
+            .insert(Arc::from(clear_id), clear_delivery.clone());
+        for _ in 0..128 {
+            clear_delivery
+                .enqueue(event(clear_id, 1, false), &abort)
+                .await
+                .unwrap();
+        }
+        let blocked_clear = {
+            let clear_delivery = clear_delivery.clone();
+            let abort = abort.clone();
+            tokio::spawn(async move {
+                clear_delivery
+                    .enqueue(event(clear_id, 1, false), &abort)
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!blocked_clear.is_finished());
+        clear_entries(&clear_map);
+        let cleared_result = tokio::time::timeout(Duration::from_millis(200), blocked_clear)
+            .await
+            .expect("clear_entries() on full delivery must wake blocked producer")
+            .unwrap();
+        assert!(cleared_result.is_none());
     }
 }

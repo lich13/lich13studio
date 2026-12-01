@@ -1,4 +1,4 @@
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useTimer } from '@renderer/hooks/useTimer'
 import type { RootState } from '@renderer/store'
 // import { selectCurrentTopicId } from '@renderer/store/newMessage'
@@ -42,7 +42,8 @@ const ChatNavigation: FC<ChatNavigationProps> = ({ containerId }) => {
   const lastMoveTime = useRef(0)
   const isHoveringNavigationRef = useRef(false)
   const isPointerInTriggerAreaRef = useRef(false)
-  const { topicPosition, showTopics } = useSettings()
+  const topicPosition = useSetting('topicPosition')
+  const showTopics = useSetting('showTopics')
   const showRightTopics = topicPosition === 'right' && showTopics
 
   const clearHideTimer = useCallback(() => {

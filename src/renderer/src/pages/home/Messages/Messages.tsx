@@ -6,7 +6,7 @@ import { useAssistant } from '@renderer/hooks/useAssistant'
 import { useChatContext } from '@renderer/hooks/useChatContext'
 import { useMessageOperations, useTopicMessages } from '@renderer/hooks/useMessageOperations'
 import useScrollPosition from '@renderer/hooks/useScrollPosition'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useShortcut } from '@renderer/hooks/useShortcuts'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { autoRenameTopic } from '@renderer/hooks/useTopic'
@@ -15,6 +15,7 @@ import { getDefaultTopic } from '@renderer/services/AssistantService'
 import { dbService } from '@renderer/services/db'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
 import { getContextCount, getGroupedMessages, getUserMessage } from '@renderer/services/MessagesService'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { estimateHistoryTokens } from '@renderer/services/TokenService'
 import store, { useAppDispatch } from '@renderer/store'
 import { messageBlocksSelectors, updateOneBlock } from '@renderer/store/messageBlock'
@@ -56,7 +57,8 @@ const Messages: React.FC<MessagesProps> = ({ assistant, topic, setActiveTopic, o
   const [isLoadingMore, setIsLoadingMore] = useState(false)
 
   const { addTopic } = useAssistant(assistant.id)
-  const { messageNavigation, showInputEstimatedTokens } = useSettings()
+  const messageNavigation = useSetting('messageNavigation')
+  const showInputEstimatedTokens = useSetting('showInputEstimatedTokens')
   const { t } = useTranslation()
   const dispatch = useAppDispatch()
   const messages = useTopicMessages(topic.id)
@@ -329,6 +331,25 @@ const Messages: React.FC<MessagesProps> = ({ assistant, topic, setActiveTopic, o
     )
   }, [messages.length, scrollToBottom, setTimeoutTimer, topic.id])
 
+  useEffect(() => {
+    if (!runtimeCapabilities.android || typeof window === 'undefined' || !window.visualViewport) {
+      return
+    }
+    const viewport = window.visualViewport
+    const onViewportResize = () => {
+      const container = scrollContainerRef.current
+      if (!container) return
+      const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight
+      if (distanceFromBottom <= 160) {
+        requestAnimationFrame(() => {
+          scrollToBottom()
+        })
+      }
+    }
+    viewport.addEventListener('resize', onViewportResize)
+    return () => viewport.removeEventListener('resize', onViewportResize)
+  }, [scrollContainerRef, scrollToBottom])
+
   const prevGroupArraysRef = useRef<Map<string, (Message & { index: number })[]>>(new Map())
   const groupedMessages = useMemo(() => {
     const rawEntries = Object.entries(getGroupedMessages(displayMessages))
@@ -385,7 +406,9 @@ const Messages: React.FC<MessagesProps> = ({ assistant, topic, setActiveTopic, o
           </ScrollContainer>
         </ContextMenu>
       </NarrowLayout>
-      {messageNavigation === 'anchor' && <MessageAnchorLine messages={displayMessages} />}
+      {!runtimeCapabilities.android && messageNavigation === 'anchor' && (
+        <MessageAnchorLine messages={displayMessages} />
+      )}
       <SelectionBox
         isMultiSelectMode={isMultiSelectMode}
         scrollContainerRef={scrollContainerRef}

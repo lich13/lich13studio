@@ -1,5 +1,6 @@
 import { loggerService } from '@logger'
 import db from '@renderer/databases'
+import type * as ApiServiceModule from '@renderer/services/ApiService'
 import { dbService } from '@renderer/services/db'
 import {
   applyFileCountDeltasInTx,
@@ -11,11 +12,17 @@ import { BlockManager } from '@renderer/services/messageStreaming/BlockManager'
 import { createCallbacks } from '@renderer/services/messageStreaming/callbacks'
 import { createStreamProcessor, type StreamProcessorCallbacks } from '@renderer/services/StreamProcessingService'
 import {
+  abortAskStreams,
+  abortMessageStream,
   abortTopicStream,
   beginStream,
   createStreamTerminalGuard,
   finishStream,
   getActiveStream,
+  hasActiveStream,
+  invalidateMessageStreams,
+  isCurrentStream,
+  isLatestStreamForMessage,
   isStreamAcceptingChunks,
   markStreamContent,
   setStreamAbort,
@@ -44,6 +51,11 @@ import { removeManyBlocks, updateOneBlock, upsertManyBlocks, upsertOneBlock } fr
 import { newMessagesActions, selectMessagesForTopic } from '../newMessage'
 
 const logger = loggerService.withContext('MessageThunk')
+let apiServiceModulePromise: Promise<typeof ApiServiceModule> | null = null
+const loadApiService = () => {
+  apiServiceModulePromise ??= import('@renderer/services/ApiService')
+  return apiServiceModulePromise
+}
 
 export const shouldMarkTopicFulfilled = (topicId: string, currentTopicId: string | null | undefined): boolean => {
   return !currentTopicId || currentTopicId !== topicId
@@ -210,22 +222,10 @@ const updateExistingMessageAndBlocksInDB = async (
   updatedBlocks: MessageBlock[]
 ) => {
   try {
-    // Always update blocks if provided
-    if (updatedBlocks.length > 0) {
-      await dbService.updateBlocks(updatedBlocks)
-    }
-
-    // Check if there are message properties to update beyond id and topicId
     const messageKeysToUpdate = Object.keys(updatedMessage).filter((key) => key !== 'id' && key !== 'topicId')
+    const persisted = await dbService.updateMessageAndBlocks(updatedMessage.topicId, updatedMessage, updatedBlocks)
 
-    if (messageKeysToUpdate.length > 0) {
-      const messageUpdatesPayload = messageKeysToUpdate.reduce<Partial<Message>>((acc, key) => {
-        ;(acc as any)[key] = (updatedMessage as any)[key]
-        return acc
-      }, {})
-
-      await dbService.updateMessage(updatedMessage.topicId, updatedMessage.id, messageUpdatesPayload)
-
+    if (persisted && messageKeysToUpdate.length > 0) {
       store.dispatch(updateTopicUpdatedAt({ topicId: updatedMessage.topicId }))
     }
   } catch (error) {
@@ -313,13 +313,20 @@ const getBlockThrottler = (id: string) => {
   return blockUpdateThrottlers.get(id)!
 }
 
-export const flushPendingBlockUpdates = async () => {
+export const flushPendingBlockUpdates = async (blockIds?: readonly string[]) => {
+  const targetIds = blockIds ? new Set(blockIds) : null
+
   for (const id of Array.from(pendingBlockReduxChanges.keys())) {
-    flushSingleBlockRedux(id)
+    if (!targetIds || targetIds.has(id)) {
+      flushSingleBlockRedux(id)
+    }
   }
 
   const dbFlushes: Promise<void>[] = []
   for (const [id, changes] of Array.from(pendingBlockDbChanges.entries())) {
+    if (targetIds && !targetIds.has(id)) {
+      continue
+    }
     pendingBlockDbChanges.delete(id)
     const throttler = blockUpdateThrottlers.get(id)
     if (throttler) {
@@ -521,10 +528,11 @@ const fetchAndProcessAssistantResponseImpl = async (
     ? { ...origAssistant, prompt: `${origAssistant.prompt}\n${topic.prompt}` }
     : origAssistant
   const assistantMsgId = assistantMessage.id
-  const streamEntry = beginStream(topicId, assistantMsgId)
+  const streamEntry = beginStream(topicId, assistantMsgId, assistantMessage.askId)
   if (!streamEntry) return
 
   let callbacks: StreamProcessorCallbacks = {}
+  let blockManager: BlockManager | null = null
   const terminalGuard = createStreamTerminalGuard()
   let abortKey: string | undefined
   let abortFn: (() => void) | undefined
@@ -532,16 +540,37 @@ const fetchAndProcessAssistantResponseImpl = async (
     setStreamPhase(streamEntry, 'connecting')
     dispatch(newMessagesActions.setTopicLoading({ topicId, loading: true }))
 
+    const isStreamActive = () => isCurrentStream(streamEntry)
+    const guardedSaveUpdatesToDB: typeof saveUpdatesToDB = async (
+      messageId,
+      targetTopicId,
+      messageUpdates,
+      blocksToUpdate
+    ) => {
+      if (!isStreamActive()) return
+      await saveUpdatesToDB(messageId, targetTopicId, messageUpdates, blocksToUpdate)
+    }
+    const guardedSaveUpdatedBlockToDB: typeof saveUpdatedBlockToDB = async (
+      blockId,
+      messageId,
+      targetTopicId,
+      stateGetter
+    ) => {
+      if (!isStreamActive()) return
+      await saveUpdatedBlockToDB(blockId, messageId, targetTopicId, stateGetter)
+    }
+
     // 创建 BlockManager 实例
-    const blockManager = new BlockManager({
+    blockManager = new BlockManager({
       dispatch,
       getState,
-      saveUpdatedBlockToDB,
-      saveUpdatesToDB,
+      saveUpdatedBlockToDB: guardedSaveUpdatedBlockToDB,
+      saveUpdatesToDB: guardedSaveUpdatesToDB,
       assistantMsgId,
       topicId,
       throttledBlockUpdate,
-      cancelThrottledBlockUpdate
+      cancelThrottledBlockUpdate,
+      isStreamActive
     })
 
     const allMessagesForTopic = selectMessagesForTopic(getState(), topicId)
@@ -581,8 +610,9 @@ const fetchAndProcessAssistantResponseImpl = async (
       getState,
       topicId,
       assistantMsgId,
-      saveUpdatesToDB,
-      assistant
+      saveUpdatesToDB: guardedSaveUpdatesToDB,
+      assistant,
+      isStreamActive
     })
     const guardedCallbacks: StreamProcessorCallbacks = {
       ...callbacks,
@@ -592,7 +622,13 @@ const fetchAndProcessAssistantResponseImpl = async (
         await callbacks.onTextChunk?.(text, providerMetadata)
       },
       onError: async (error) => {
-        if (streamEntry.phase === 'aborted' || !getState().messages.entities[assistantMsgId]) return
+        if (
+          streamEntry.phase === 'aborted' ||
+          !isCurrentStream(streamEntry) ||
+          !getState().messages.entities[assistantMsgId]
+        ) {
+          return
+        }
         if (!terminalGuard.acceptError()) return
         await callbacks.onError?.(error)
       },
@@ -614,7 +650,7 @@ const fetchAndProcessAssistantResponseImpl = async (
     }
     setStreamAbort(streamEntry, abortFn)
 
-    const { transformMessagesAndFetch } = await import('@renderer/services/ApiService')
+    const { transformMessagesAndFetch } = await loadApiService()
     await transformMessagesAndFetch(
       {
         messages: messagesForContext,
@@ -645,6 +681,7 @@ const fetchAndProcessAssistantResponseImpl = async (
     // 统一错误处理：确保 loading 状态被正确设置，避免队列任务卡住
     if (
       streamEntry.phase !== 'aborted' &&
+      isCurrentStream(streamEntry) &&
       Boolean(getState().messages.entities[assistantMsgId]) &&
       terminalGuard.acceptError()
     ) {
@@ -654,41 +691,62 @@ const fetchAndProcessAssistantResponseImpl = async (
         logger.error('Error in onError callback:', callbackError as Error)
       }
     }
-    // 确保无论如何都设置 loading 为 false（onError 回调中已设置，这里是保险）
-    dispatch(newMessagesActions.setTopicLoading({ topicId, loading: false }))
   } finally {
-    await flushPendingBlockUpdates()
-    if (abortKey && abortFn) removeAbortController(abortKey, abortFn)
-    const assistantEntity = getState().messages.entities[assistantMsgId]
-    const finalStatus = assistantEntity?.status
-    if (assistantEntity && (streamEntry.phase === 'aborted' || finalStatus === AssistantMessageStatus.PAUSED)) {
-      const blocksToPersistOnAbort: MessageBlock[] = []
-      for (const blockId of assistantEntity.blocks || []) {
-        cancelThrottledBlockUpdate(blockId)
-        const block = getState().messageBlocks.entities[blockId]
-        const changes = block ? buildPausedBlockChanges(block) : null
-        if (block && changes) {
-          dispatch(updateOneBlock({ id: blockId, changes }))
-          const updated = getState().messageBlocks.entities[blockId]
-          blocksToPersistOnAbort.push(updated ?? ({ ...block, ...changes } as MessageBlock))
-        }
-      }
-      if (blocksToPersistOnAbort.length > 0) {
-        await dbService.updateBlocks(blocksToPersistOnAbort).catch((persistError) => {
-          logger.warn('[fetchAndProcessAssistantResponseImpl] Failed to persist paused tool blocks:', persistError)
-        })
+    const ownedBlockIds = new Set<string>(assistantMessage.blocks || [])
+    if (blockManager) {
+      for (const blockId of blockManager.ownedBlockIds) {
+        ownedBlockIds.add(blockId)
       }
     }
-    const reason =
-      finalStatus === AssistantMessageStatus.SUCCESS
-        ? 'completed'
-        : finalStatus === AssistantMessageStatus.PAUSED || streamEntry.phase === 'aborted'
-          ? 'paused'
-          : finalStatus === AssistantMessageStatus.ERROR
-            ? 'error'
-            : 'error'
-    finishStream(streamEntry, reason)
-    dispatch(newMessagesActions.setTopicLoading({ topicId, loading: false }))
+
+    if (isLatestStreamForMessage(streamEntry)) {
+      const assistantBlockIds = collectTopicBlockIdsToEvict(getState(), [assistantMsgId]).filter((id) =>
+        ownedBlockIds.has(id)
+      )
+      if (assistantBlockIds.length > 0) {
+        await flushPendingBlockUpdates(assistantBlockIds)
+      }
+    }
+
+    if (abortKey && abortFn) removeAbortController(abortKey, abortFn)
+
+    if (isLatestStreamForMessage(streamEntry)) {
+      const assistantEntity = getState().messages.entities[assistantMsgId]
+      const finalStatus = assistantEntity?.status
+      if (assistantEntity && (streamEntry.phase === 'aborted' || finalStatus === AssistantMessageStatus.PAUSED)) {
+        const blocksToPersistOnAbort: MessageBlock[] = []
+        for (const blockId of assistantEntity.blocks || []) {
+          if (!ownedBlockIds.has(blockId)) continue
+          cancelThrottledBlockUpdate(blockId)
+          const block = getState().messageBlocks.entities[blockId]
+          const changes = block ? buildPausedBlockChanges(block) : null
+          if (block && changes) {
+            dispatch(updateOneBlock({ id: blockId, changes }))
+            const updated = getState().messageBlocks.entities[blockId]
+            blocksToPersistOnAbort.push(updated ?? ({ ...block, ...changes } as MessageBlock))
+          }
+        }
+        if (blocksToPersistOnAbort.length > 0 && isLatestStreamForMessage(streamEntry)) {
+          await dbService.updateBlocks(blocksToPersistOnAbort).catch((persistError) => {
+            logger.warn('[fetchAndProcessAssistantResponseImpl] Failed to persist paused tool blocks:', persistError)
+          })
+        }
+      }
+      const reason =
+        finalStatus === AssistantMessageStatus.SUCCESS
+          ? 'completed'
+          : finalStatus === AssistantMessageStatus.PAUSED || streamEntry.phase === 'aborted'
+            ? 'paused'
+            : finalStatus === AssistantMessageStatus.ERROR
+              ? 'error'
+              : 'error'
+      finishStream(streamEntry, reason)
+    } else {
+      finishStream(streamEntry, streamEntry.phase === 'aborted' ? 'aborted' : 'error')
+    }
+    if (!hasActiveStream(topicId)) {
+      dispatch(newMessagesActions.setTopicLoading({ topicId, loading: false }))
+    }
   }
 }
 
@@ -766,12 +824,8 @@ export const deleteSingleMessageThunk =
     const blockIdsToDelete = messageToDelete.blocks || []
 
     try {
-      if (getActiveStream(topicId)?.assistantMsgId === messageId) {
-        abortTopicStream(topicId)
-      }
-      if (messageToDelete.role === 'assistant' && messageToDelete.askId) {
-        abortCompletion(messageToDelete.askId)
-      }
+      abortMessageStream(messageId)
+      invalidateMessageStreams(messageId)
       cancelMultipleBlockUpdates(blockIdsToDelete)
       await dbService.deleteMessage(topicId, messageId)
       const finalBlocksToDelete = Array.from(
@@ -781,6 +835,41 @@ export const deleteSingleMessageThunk =
       dispatch(newMessagesActions.removeMessage({ topicId, messageId }))
     } catch (error) {
       logger.error(`[deleteSingleMessage] Failed to delete message ${messageId}:`, error as Error)
+    }
+  }
+
+/**
+ * Thunk to batch-delete multiple selected messages and their associated blocks in a single DB transaction.
+ */
+export const deleteMessagesThunk =
+  (topicId: string, messageIds: string[]) => async (dispatch: AppDispatch, getState: () => RootState) => {
+    const currentState = getState()
+    const messagesToDelete = messageIds
+      .map((id) => currentState.messages.entities[id])
+      .filter((msg): msg is Message => Boolean(msg && msg.topicId === topicId))
+
+    if (messagesToDelete.length === 0) {
+      return
+    }
+
+    const validMessageIds = messagesToDelete.map((m) => m.id)
+    const blockIdsToDelete = messagesToDelete.flatMap((m) => m.blocks || [])
+
+    try {
+      for (const msgId of validMessageIds) {
+        abortMessageStream(msgId)
+        invalidateMessageStreams(msgId)
+      }
+      cancelMultipleBlockUpdates(blockIdsToDelete)
+      await dbService.deleteMessages(topicId, validMessageIds)
+      const finalBlocksToDelete = Array.from(
+        new Set([...blockIdsToDelete, ...collectTopicBlockIdsToEvict(getState(), validMessageIds)])
+      )
+      cleanupMultipleBlocks(dispatch, finalBlocksToDelete)
+      dispatch(newMessagesActions.removeMessages({ topicId, messageIds: validMessageIds }))
+    } catch (error) {
+      logger.error(`[deleteMessagesThunk] Failed to delete messages in topic ${topicId}:`, error as Error)
+      throw error
     }
   }
 
@@ -809,9 +898,10 @@ export const deleteMessageGroupThunk =
     const messageIdsToDelete = messagesToDelete.map((m) => m.id)
 
     try {
-      const activeStream = getActiveStream(topicId)
-      if (activeStream && messageIdsToDelete.includes(activeStream.assistantMsgId)) {
-        abortTopicStream(topicId)
+      abortAskStreams(topicId, askId)
+      for (const msgId of messageIdsToDelete) {
+        abortMessageStream(msgId)
+        invalidateMessageStreams(msgId)
       }
       abortCompletion(askId)
       cancelMultipleBlockUpdates(blockIdsToDelete)
@@ -838,6 +928,9 @@ export const clearTopicMessagesThunk =
       }
       const state = getState()
       const messageIdsToClear = state.messages.messageIdsByTopic[topicId] || []
+      for (const msgId of messageIdsToClear) {
+        invalidateMessageStreams(msgId)
+      }
       const blockIdsToDeleteSet = new Set<string>(collectTopicBlockIdsToEvict(state, messageIdsToClear))
 
       messageIdsToClear.forEach((messageId) => {
@@ -919,6 +1012,8 @@ export const resendMessageThunk =
 
       // 先处理已有的重传
       for (const originalMsg of assistantMessagesToReset) {
+        abortMessageStream(originalMsg.id)
+        invalidateMessageStreams(originalMsg.id)
         const modelToSet =
           assistantMessagesToReset.length === 1 && !userMessageToResend?.mentions?.length
             ? assistant.model
@@ -940,10 +1035,18 @@ export const resendMessageThunk =
       }
 
       // 再处理新的重传（用户消息提及，但是现有助手消息中不存在提及的模型）
-      const originModelSet = new Set(assistantMessagesToReset.map((m) => m.model).filter((m) => m !== undefined))
-      const mentionedModelSet = new Set(userMessageToResend.mentions ?? [])
-      const newModelSet = new Set([...mentionedModelSet].filter((m) => !originModelSet.has(m)))
-      for (const model of newModelSet) {
+      const getModelKey = (model: Model) => `${model.provider}:${model.id}`
+      const originModelKeys = new Set(
+        assistantMessagesToReset
+          .map((m) => m.model)
+          .filter((m): m is Model => m !== undefined)
+          .map(getModelKey)
+      )
+      const seenMentionKeys = new Set<string>()
+      for (const model of userMessageToResend.mentions ?? []) {
+        const key = getModelKey(model)
+        if (originModelKeys.has(key) || seenMentionKeys.has(key)) continue
+        seenMentionKeys.add(key)
         const assistantMessage = createAssistantMessage(assistant.id, topicId, {
           askId: userMessageToResend.id,
           model: model,
@@ -1063,7 +1166,9 @@ export const regenerateAssistantResponseThunk =
         return
       }
 
-      // 4. Get Block IDs to delete
+      // 4. Abort/invalidate any prior stream attempt for this assistant message and get Block IDs to delete
+      abortMessageStream(messageToResetEntity.id)
+      invalidateMessageStreams(messageToResetEntity.id)
       const blockIdsToDelete = [...(messageToResetEntity.blocks || [])]
 
       // 5. Reset the message entity in Redux
@@ -1516,13 +1621,8 @@ export const updateMessageAndBlocksThunk =
       if (blockUpdatesList.length > 0) {
         dispatch(upsertManyBlocks(blockUpdatesList))
       }
-      // Update message properties if provided
-      if (messageUpdates && Object.keys(messageUpdates).length > 0 && messageId) {
-        await dbService.updateMessage(topicId, messageId, messageUpdates)
-      }
-      // Update blocks if provided
-      if (blockUpdatesList.length > 0) {
-        await dbService.updateBlocks(blockUpdatesList)
+      if ((messageUpdates && messageId) || blockUpdatesList.length > 0) {
+        await dbService.updateMessageAndBlocks(topicId, messageUpdates, blockUpdatesList)
       }
 
       dispatch(updateTopicUpdatedAt({ topicId }))
@@ -1723,10 +1823,14 @@ export const loadTopicMessagesThunk =
         repairedMessageCount: repairedMessages.length
       })
 
-      if (repairedMessages.length > 0) {
-        await Promise.all(
-          repairedMessages.map((message) => dbService.updateMessage(topicId, message.id, { status: message.status }))
-        )
+      if (repairedMessages.length === 1) {
+        await dbService.updateMessage(topicId, repairedMessages[0].id, { status: repairedMessages[0].status })
+      } else if (repairedMessages.length > 1) {
+        const updatesByMessageId = new Map<string, Partial<Message>>()
+        for (const message of repairedMessages) {
+          updatesByMessageId.set(message.id, { status: message.status })
+        }
+        await dbService.updateMessages(topicId, updatesByMessageId)
       }
 
       if (blocksToPersist.length > 0) {

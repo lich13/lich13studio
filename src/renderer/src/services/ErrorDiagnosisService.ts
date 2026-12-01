@@ -20,17 +20,13 @@ export interface DiagnosisContext {
 }
 
 /** Use the same local rules as the error card; diagnostics never call a model. */
-export function diagnoseError(
-  error: SerializedError,
-  language: string,
-  context?: DiagnosisContext
-): Promise<DiagnosisResult> {
+export function diagnoseError(error: SerializedError, language: string, context?: DiagnosisContext): DiagnosisResult {
   const classification = classifyError(error, context?.providerName)
   const summary = t(classification.i18nKey, { lng: language })
-  return Promise.resolve({
+  return {
     summary,
     category: classification.category,
     explanation: summary,
     steps: classification.navTarget ? [{ text: t('error.diagnosis.go_to_settings', { lng: language }) }] : []
-  })
+  }
 }

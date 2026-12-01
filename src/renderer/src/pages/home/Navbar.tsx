@@ -3,7 +3,6 @@ import { HStack } from '@renderer/components/Layout'
 import NavbarIcon from '@renderer/components/NavbarIcon'
 import SearchPopup from '@renderer/components/Popups/SearchPopup'
 import { useSettings } from '@renderer/hooks/useSettings'
-import { useShortcut } from '@renderer/hooks/useShortcuts'
 import { useAppDispatch } from '@renderer/store'
 import { setNarrowMode } from '@renderer/store/settings'
 import type { Assistant, Topic } from '@renderer/types'
@@ -24,10 +23,6 @@ interface Props {
 const HeaderNavbar: FC<Props> = () => {
   const { narrowMode } = useSettings()
   const dispatch = useAppDispatch()
-
-  useShortcut('search_message', () => {
-    void SearchPopup.show()
-  })
 
   const handleNarrowModeToggle = () => {
     dispatch(setNarrowMode(!narrowMode))

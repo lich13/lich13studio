@@ -35,6 +35,27 @@ import i18n from 'i18next'
 import { convertFileBlockToFilePart, convertFileBlockToTextPart } from './fileProcessor'
 
 const logger = loggerService.withContext('messageConverter')
+const ATTACHMENT_READ_CONCURRENCY = 4
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  mapper: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const workerCount = Math.min(limit, items.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex++
+        results[currentIndex] = await mapper(items[currentIndex], currentIndex)
+      }
+    })
+  )
+  return results
+}
 
 /**
  * 转换消息为 AI SDK 参数格式
@@ -65,43 +86,49 @@ export async function convertMessageToSdkParam(
 }
 
 async function convertImageBlockToImagePart(imageBlocks: ImageMessageBlock[]): Promise<Array<ImagePart>> {
-  const parts: Array<ImagePart> = []
-  for (const imageBlock of imageBlocks) {
-    if (imageBlock.file) {
-      try {
-        const ext = imageBlock.file.ext.startsWith('.') ? imageBlock.file.ext : `.${imageBlock.file.ext}`
-        const image = await window.api.file.base64Image(imageBlock.file.id + ext)
-        parts.push({
-          type: 'image',
-          image: image.base64,
-          mediaType: image.mime
-        })
-      } catch (error) {
-        logger.error('Failed to load image file, image will be excluded from message:', {
-          fileId: imageBlock.file.id,
-          fileName: imageBlock.file.origin_name,
-          error: error as Error
-        })
+  const mapped = await mapWithConcurrency(
+    imageBlocks,
+    ATTACHMENT_READ_CONCURRENCY,
+    async (imageBlock): Promise<ImagePart | null> => {
+      if (imageBlock.file) {
+        try {
+          const ext = imageBlock.file.ext.startsWith('.') ? imageBlock.file.ext : `.${imageBlock.file.ext}`
+          const image = await window.api.file.base64Image(imageBlock.file.id + ext)
+          return {
+            type: 'image',
+            image: image.base64,
+            mediaType: image.mime
+          }
+        } catch (error) {
+          logger.error('Failed to load image file, image will be excluded from message:', {
+            fileId: imageBlock.file.id,
+            fileName: imageBlock.file.origin_name,
+            error: error as Error
+          })
+          return null
+        }
       }
-    } else if (imageBlock.url) {
-      const url = imageBlock.url
-      const parseResult = parseDataUrl(url)
-      if (parseResult?.isBase64) {
-        const { mediaType, data } = parseResult
-        parts.push({ type: 'image', image: data, ...(mediaType ? { mediaType } : {}) })
-      } else if (url.startsWith('data:')) {
-        // Malformed data URL or non-base64 data URL
-        logger.error('Malformed or non-base64 data URL detected, image will be excluded:', {
-          urlPrefix: url.slice(0, 50) + '...'
-        })
-        continue
-      } else {
+      if (imageBlock.url) {
+        const url = imageBlock.url
+        const parseResult = parseDataUrl(url)
+        if (parseResult?.isBase64) {
+          const { mediaType, data } = parseResult
+          return { type: 'image', image: data, ...(mediaType ? { mediaType } : {}) }
+        }
+        if (url.startsWith('data:')) {
+          // Malformed data URL or non-base64 data URL
+          logger.error('Malformed or non-base64 data URL detected, image will be excluded:', {
+            urlPrefix: url.slice(0, 50) + '...'
+          })
+          return null
+        }
         // For remote URLs we keep payload minimal to match existing expectations.
-        parts.push({ type: 'image', image: url })
+        return { type: 'image', image: url }
       }
+      return null
     }
-  }
-  return parts
+  )
+  return mapped.filter((part): part is ImagePart => part !== null)
 }
 
 /**
@@ -119,35 +146,40 @@ async function convertMessageToUserModelMessage(
     parts.push({ type: 'text', text: content })
   }
 
-  // 处理图片（仅在支持视觉的模型中）
-  if (isVisionModel) {
-    parts.push(...(await convertImageBlockToImagePart(imageBlocks)))
-  }
-  // 处理文件
-  for (const fileBlock of fileBlocks) {
-    const file = fileBlock.file
-    let processed = false
+  // 处理图片（仅在支持视觉的模型中）与文件（受限并发，保持顺序）
+  const [imageParts, fileParts] = await Promise.all([
+    isVisionModel ? convertImageBlockToImagePart(imageBlocks) : Promise.resolve<ImagePart[]>([]),
+    mapWithConcurrency(
+      fileBlocks,
+      ATTACHMENT_READ_CONCURRENCY,
+      async (fileBlock): Promise<TextPart | FilePart | null> => {
+        const file = fileBlock.file
 
-    if (model) {
-      const filePart = await convertFileBlockToFilePart(fileBlock, model)
-      if (filePart) {
-        parts.push(filePart)
-        logger.debug(`File ${file.origin_name} processed as native file format`)
-        processed = true
-      }
-    }
+        if (model) {
+          const filePart = await convertFileBlockToFilePart(fileBlock, model)
+          if (filePart) {
+            logger.debug(`File ${file.origin_name} processed as native file format`)
+            return filePart
+          }
+        }
 
-    // 如果原生处理失败，回退到文本提取
-    if (!processed) {
-      const textPart = await convertFileBlockToTextPart(fileBlock)
-      if (textPart) {
-        parts.push(textPart)
-        logger.debug(`File ${file.origin_name} processed as text content`)
-      } else {
+        // 如果原生处理失败，回退到文本提取
+        const textPart = await convertFileBlockToTextPart(fileBlock)
+        if (textPart) {
+          logger.debug(`File ${file.origin_name} processed as text content`)
+          return textPart
+        }
+
         logger.warn(`File ${file.origin_name} could not be processed in any format`)
         window.toast.error(i18n.t('message.error.file.process_failed', { name: file.origin_name }))
+        return null
       }
-    }
+    )
+  ])
+
+  parts.push(...imageParts)
+  for (const part of fileParts) {
+    if (part) parts.push(part)
   }
 
   return {
@@ -246,21 +278,24 @@ async function convertMessageToAssistantModelMessage(
     parts.push(textPart)
   }
 
-  for (const fileBlock of fileBlocks) {
-    // 优先尝试原生文件支持（PDF等）
-    if (model) {
-      const filePart = await convertFileBlockToFilePart(fileBlock, model)
-      if (filePart) {
-        parts.push(filePart)
-        continue
+  const assistantFileParts = await mapWithConcurrency(
+    fileBlocks,
+    ATTACHMENT_READ_CONCURRENCY,
+    async (fileBlock): Promise<TextPart | FilePart | null> => {
+      // 优先尝试原生文件支持（PDF等）
+      if (model) {
+        const filePart = await convertFileBlockToFilePart(fileBlock, model)
+        if (filePart) {
+          return filePart
+        }
       }
-    }
 
-    // 回退到文本处理
-    const textPart = await convertFileBlockToTextPart(fileBlock)
-    if (textPart) {
-      parts.push(textPart)
+      // 回退到文本处理
+      return (await convertFileBlockToTextPart(fileBlock)) ?? null
     }
+  )
+  for (const part of assistantFileParts) {
+    if (part) parts.push(part)
   }
 
   // 当 parts 为空但有图片时，添加占位文本

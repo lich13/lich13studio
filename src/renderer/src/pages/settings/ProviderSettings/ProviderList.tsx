@@ -18,7 +18,18 @@ import { getFancyProviderName, matchKeywordsInModel, matchKeywordsInProvider, uu
 import { inferProviderPlatform, PLATFORM_NAMES, PROVIDER_PLATFORMS, type ProviderPlatform } from '@shared/platforms'
 import type { MenuProps } from 'antd'
 import { Button, Dropdown, Empty, Input, Select, Tag } from 'antd'
-import { ArrowLeft, GripVertical, Link2, MoreHorizontal, PlusIcon, Search, UserPen } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  ArrowUpToLine,
+  GripVertical,
+  Link2,
+  MoreHorizontal,
+  PlusIcon,
+  Search,
+  UserPen
+} from 'lucide-react'
 import type { FC } from 'react'
 import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -37,9 +48,11 @@ const BUTTON_WRAPPER_HEIGHT = 50
 interface ProviderListProps {
   /** Whether in onboarding mode for new users */
   isOnboarding?: boolean
+  /** Optional mobile parent header hook to avoid stacking duplicate detail headers */
+  onMobileHeaderChange?: (header: { title: string; onBack: () => void } | null) => void
 }
 
-const ProviderList: FC<ProviderListProps> = ({ isOnboarding = false }) => {
+const ProviderList: FC<ProviderListProps> = ({ isOnboarding = false, onMobileHeaderChange }) => {
   const [searchParams, setSearchParams] = useSearchParams()
   const providers = useAllProviders()
   const { updateProviders, addProvider, removeProvider, updateProvider } = useProviders()
@@ -51,11 +64,30 @@ const ProviderList: FC<ProviderListProps> = ({ isOnboarding = false }) => {
     providers[0] ? inferProviderPlatform(providers[0]) : 'openai'
   )
   const [mobileDetail, setMobileDetail] = useState(false)
-  useMobileBack(runtimeCapabilities.android && mobileDetail, () => setMobileDetail(false))
+  const closeMobileDetail = useCallback(() => setMobileDetail(false), [])
+  useMobileBack(runtimeCapabilities.android && mobileDetail, closeMobileDetail)
   const [catalogVisible, setCatalogVisible] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [providerLogos, setProviderLogos] = useState<Record<string, string>>({})
   const listRef = useRef<DraggableVirtualListRef>(null)
+
+  const mobileDetailTitle = catalogVisible
+    ? `${PLATFORM_NAMES[platform]} · ${t('platform.models_title')}`
+    : selectedProvider
+      ? getFancyProviderName(selectedProvider)
+      : t('settings.provider.title')
+
+  useEffect(() => {
+    if (!onMobileHeaderChange) return
+    if (runtimeCapabilities.android && mobileDetail) {
+      onMobileHeaderChange({ title: mobileDetailTitle, onBack: closeMobileDetail })
+    } else {
+      onMobileHeaderChange(null)
+    }
+    return () => {
+      onMobileHeaderChange(null)
+    }
+  }, [closeMobileDetail, mobileDetail, mobileDetailTitle, onMobileHeaderChange])
 
   const setSelectedProvider = useCallback((provider: Provider) => {
     startTransition(() => {
@@ -173,6 +205,23 @@ const ProviderList: FC<ProviderListProps> = ({ isOnboarding = false }) => {
     setSelectedProvider(provider)
   }
 
+  const moveFilteredProvider = useCallback(
+    (providerId: string, target: 'up' | 'down' | 'top') => {
+      const samePlatform = providers.filter((p) => inferProviderPlatform(p) === platform)
+      const currentIdx = samePlatform.findIndex((p) => p.id === providerId)
+      if (currentIdx === -1) return
+      const nextIdx = target === 'top' ? 0 : target === 'up' ? currentIdx - 1 : currentIdx + 1
+      if (nextIdx < 0 || nextIdx >= samePlatform.length || nextIdx === currentIdx) return
+      const reorderedPlatform = [...samePlatform]
+      const [moved] = reorderedPlatform.splice(currentIdx, 1)
+      reorderedPlatform.splice(nextIdx, 0, moved)
+      let cursor = 0
+      const updated = providers.map((p) => (inferProviderPlatform(p) === platform ? reorderedPlatform[cursor++] : p))
+      updateProviders(updated)
+    },
+    [platform, providers, updateProviders]
+  )
+
   const getDropdownMenus = (provider: Provider): MenuProps['items'] => {
     const noteMenu = {
       label: t('settings.provider.notes.title'),
@@ -268,18 +317,51 @@ const ProviderList: FC<ProviderListProps> = ({ isOnboarding = false }) => {
       }
     }
 
-    const menus = [editMenu, noteMenu, deleteMenu]
+    const samePlatformProviders = providers.filter((p) => inferProviderPlatform(p) === platform)
+    const platformIdx = samePlatformProviders.findIndex((p) => p.id === provider.id)
+    const mobileSortMenus: MenuProps['items'] = runtimeCapabilities.android
+      ? [
+          ...(platformIdx > 0
+            ? [
+                {
+                  label: t('mobile.sort.moveTop'),
+                  key: 'move-top',
+                  icon: <ArrowUpToLine size={14} />,
+                  onClick: () => moveFilteredProvider(provider.id, 'top')
+                },
+                {
+                  label: t('mobile.sort.moveUp'),
+                  key: 'move-up',
+                  icon: <ArrowUp size={14} />,
+                  onClick: () => moveFilteredProvider(provider.id, 'up')
+                }
+              ]
+            : []),
+          ...(platformIdx >= 0 && platformIdx < samePlatformProviders.length - 1
+            ? [
+                {
+                  label: t('mobile.sort.moveDown'),
+                  key: 'move-down',
+                  icon: <ArrowDown size={14} />,
+                  onClick: () => moveFilteredProvider(provider.id, 'down')
+                }
+              ]
+            : [])
+        ]
+      : []
+
+    const menus = [...mobileSortMenus, editMenu, noteMenu, deleteMenu]
 
     if (providers.filter((p) => p.id === provider.id).length > 1) {
       return menus
     }
 
     if (isSystemProvider(provider)) {
-      return [noteMenu]
+      return [...mobileSortMenus, noteMenu]
     } else if (provider.isSystem) {
       // 这里是处理数据中存在新版本删掉的系统提供商的情况
       // 未来期望能重构一下，不要依赖isSystem字段
-      return [noteMenu, deleteMenu]
+      return [...mobileSortMenus, noteMenu, deleteMenu]
     } else {
       return menus
     }
@@ -315,22 +397,12 @@ const ProviderList: FC<ProviderListProps> = ({ isOnboarding = false }) => {
 
   return (
     <Container className="provider-page selectable">
-      {runtimeCapabilities.android && mobileDetail && (
+      {runtimeCapabilities.android && mobileDetail && !onMobileHeaderChange && (
         <div className="mobile-detail-header">
-          <Button
-            type="text"
-            className="mobile-back-btn"
-            icon={<ArrowLeft size={18} />}
-            onClick={() => setMobileDetail(false)}>
+          <Button type="text" className="mobile-back-btn" icon={<ArrowLeft size={18} />} onClick={closeMobileDetail}>
             {t('common.back')}
           </Button>
-          <div className="mobile-detail-title">
-            {catalogVisible
-              ? `${PLATFORM_NAMES[platform]} · ${t('platform.models_title')}`
-              : selectedProvider
-                ? getFancyProviderName(selectedProvider)
-                : t('settings.provider.title')}
-          </div>
+          <div className="mobile-detail-title">{mobileDetailTitle}</div>
         </div>
       )}
       <ProviderListContainer

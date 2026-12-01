@@ -1,9 +1,8 @@
 import EmojiAvatar from '@renderer/components/Avatar/EmojiAvatar'
-import { APP_NAME, AppLogo, isLocalAi } from '@renderer/config/env'
 import { getModelLogoById } from '@renderer/config/models'
 import { useTheme } from '@renderer/context/ThemeProvider'
 import useAvatar from '@renderer/hooks/useAvatar'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { getMessageModelId } from '@renderer/services/MessagesService'
 import { getModelName } from '@renderer/services/ModelService'
@@ -24,8 +23,7 @@ interface MessageLineProps {
   messages: Message[]
 }
 
-const getAvatarSource = (isLocalAi: boolean, modelId: string | undefined, theme: 'light' | 'dark' | 'system') => {
-  if (isLocalAi) return AppLogo
+const getAvatarSource = (modelId: string | undefined, theme: 'light' | 'dark' | 'system') => {
   return modelId ? getModelLogoById(modelId, theme) : undefined
 }
 
@@ -34,16 +32,47 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
   const avatar = useAvatar()
   const { theme } = useTheme()
   const dispatch = useAppDispatch()
-  const { userName } = useSettings()
+  const userName = useSetting('userName')
   const { setTimeoutTimer } = useTimer()
 
   const messagesListRef = useRef<HTMLDivElement>(null)
   const messageItemsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const containerRef = useRef<HTMLDivElement>(null)
+  const itemCentersRef = useRef<Map<string, number>>(new Map())
+  const listMetricsRef = useRef<{
+    containerTop: number
+    containerHeight: number
+    listTop: number
+    listHeight: number
+  } | null>(null)
+  const mouseMoveRafRef = useRef<number | null>(null)
+  const pendingClientYRef = useRef<number | null>(null)
 
   const [mouseY, setMouseY] = useState<number | null>(null)
   const [listOffsetY, setListOffsetY] = useState(0)
   const [containerHeight, setContainerHeight] = useState<number | null>(null)
+
+  const measureItemCenters = useCallback(() => {
+    const listEl = messagesListRef.current
+    const containerEl = containerRef.current
+    if (!listEl || !containerEl) return
+
+    const containerRect = containerEl.getBoundingClientRect()
+    const listRect = listEl.getBoundingClientRect()
+    listMetricsRef.current = {
+      containerTop: containerRect.top,
+      containerHeight: containerRect.height,
+      listTop: listRect.top,
+      listHeight: listRect.height
+    }
+
+    const centers = new Map<string, number>()
+    messageItemsRef.current.forEach((el, id) => {
+      const rect = el.getBoundingClientRect()
+      centers.set(id, rect.top + rect.height / 2 - listRect.top)
+    })
+    itemCentersRef.current = centers
+  }, [])
 
   useEffect(() => {
     const updateHeight = () => {
@@ -53,6 +82,7 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
           setContainerHeight(parentElement.clientHeight)
         }
       }
+      listMetricsRef.current = null
     }
 
     updateHeight()
@@ -63,17 +93,24 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
     }
   }, [messages])
 
-  // 函数用于计算根据距离的变化值
+  useEffect(() => {
+    return () => {
+      if (mouseMoveRafRef.current !== null) {
+        cancelAnimationFrame(mouseMoveRafRef.current)
+        mouseMoveRafRef.current = null
+      }
+    }
+  }, [])
+
+  // 函数用于计算根据距离的变化值（使用缓存中心点，避免每帧强制重排）
   const calculateValueByDistance = useCallback(
     (itemId: string, maxValue: number) => {
       if (mouseY === null) return 0
 
-      const element = messageItemsRef.current.get(itemId)
-      if (!element) return 0
+      const centerY = itemCentersRef.current.get(itemId)
+      if (centerY === undefined) return 0
 
-      const rect = element.getBoundingClientRect()
-      const centerY = rect.top + rect.height / 2
-      const distance = Math.abs(centerY - (messagesListRef.current?.getBoundingClientRect().top || 0) - mouseY)
+      const distance = Math.abs(centerY - mouseY)
       const maxDistance = 100
 
       return Math.max(0, maxValue * (1 - distance / maxDistance))
@@ -83,10 +120,6 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
 
   const getUserName = useCallback(
     (message: Message) => {
-      if (isLocalAi && message.role !== 'user') {
-        return APP_NAME
-      }
-
       if (message.role === 'assistant') {
         if (message.model) {
           return getModelName(message.model) || message.model.name || message.modelId || ''
@@ -156,23 +189,43 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
 
   if (messages.length === 0) return null
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (messagesListRef.current) {
-      const containerRect = e.currentTarget.getBoundingClientRect()
-      const listRect = messagesListRef.current.getBoundingClientRect()
-      setMouseY(e.clientY - listRect.top)
+  const handleMouseEnter = () => {
+    measureItemCenters()
+  }
 
-      if (listRect.height > containerRect.height) {
-        const mousePositionRatio = (e.clientY - containerRect.top) / containerRect.height
-        const maxOffset = (containerRect.height - listRect.height) / 2 - 20
-        setListOffsetY(-maxOffset + mousePositionRatio * (maxOffset * 2))
-      } else {
-        setListOffsetY(0)
+  const handleMouseMove = (e: React.MouseEvent) => {
+    pendingClientYRef.current = e.clientY
+    if (mouseMoveRafRef.current !== null) return
+
+    mouseMoveRafRef.current = requestAnimationFrame(() => {
+      mouseMoveRafRef.current = null
+      const clientY = pendingClientYRef.current
+      if (clientY === null) return
+
+      if (!listMetricsRef.current) {
+        measureItemCenters()
       }
-    }
+      const metrics = listMetricsRef.current
+      if (!metrics) return
+
+      let nextOffsetY = 0
+      if (metrics.listHeight > metrics.containerHeight && metrics.containerHeight > 0) {
+        const mousePositionRatio = (clientY - metrics.containerTop) / metrics.containerHeight
+        const maxOffset = (metrics.containerHeight - metrics.listHeight) / 2 - 20
+        nextOffsetY = -maxOffset + mousePositionRatio * (maxOffset * 2)
+      }
+      setListOffsetY(nextOffsetY)
+      setMouseY(clientY - (metrics.listTop + nextOffsetY))
+    })
   }
 
   const handleMouseLeave = () => {
+    if (mouseMoveRafRef.current !== null) {
+      cancelAnimationFrame(mouseMoveRafRef.current)
+      mouseMoveRafRef.current = null
+    }
+    pendingClientYRef.current = null
+    listMetricsRef.current = null
     setMouseY(null)
     setListOffsetY(0)
   }
@@ -180,6 +233,7 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
   return (
     <MessageLineContainer
       ref={containerRef}
+      onMouseEnter={handleMouseEnter}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       $height={containerHeight}>
@@ -203,7 +257,7 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
           const opacity = 0.5 + calculateValueByDistance(message.id, 1)
           const scale = 1 + calculateValueByDistance(message.id, 1.2)
           const size = 10 + calculateValueByDistance(message.id, 20)
-          const avatarSource = getAvatarSource(isLocalAi, getMessageModelId(message), theme)
+          const avatarSource = getAvatarSource(getMessageModelId(message), theme)
           const username = removeLeadingEmoji(getUserName(message))
           const content = getMainTextContent(message)
 
@@ -230,7 +284,7 @@ const MessageAnchorLine: FC<MessageLineProps> = ({ messages }) => {
                   src={avatarSource}
                   size={size}
                   style={{
-                    border: isLocalAi ? '1px solid var(--color-border-soft)' : 'none',
+                    border: 'none',
                     filter: theme === 'dark' ? 'invert(0.05)' : undefined
                   }}
                 />

@@ -60,19 +60,30 @@ export const useCodeHighlight = ({ rawLines, language, callerId }: UseCodeHighli
       pendingReleaseRef.current = true
     }
 
-    const fullContent = lines.join('\n').trimEnd()
+    const currentContent = (targetCount === lines.length ? lines : lines.slice(0, targetCount)).join('\n').trimEnd()
     const prevHighlighted = lastHighlightedContentRef.current
-    const isPrefixContinuation = prevHighlighted === null || fullContent.startsWith(prevHighlighted)
 
-    if (!processingRef.current && isPrefixContinuation && targetCount < tokenLinesCountRef.current) {
-      if (pendingReleaseRef.current) {
-        pendingReleaseRef.current = false
-        cleanupTokenizersRef.current(callerIdRef.current)
+    if (!processingRef.current && targetCount < tokenLinesCountRef.current) {
+      let isPrefixContinuation = prevHighlighted === null
+      if (!isPrefixContinuation && prevHighlighted !== null) {
+        if (targetCount === lines.length) {
+          isPrefixContinuation = currentContent.startsWith(prevHighlighted)
+        } else if (prevHighlighted.startsWith(currentContent)) {
+          // Only join the exact prefix of lines needed to verify continuation, avoiding full-file join
+          const neededLines = Math.min(lines.length, tokenLinesCountRef.current + 1)
+          isPrefixContinuation = lines.slice(0, neededLines).join('\n').trimEnd().startsWith(prevHighlighted)
+        }
       }
-      return
+
+      if (isPrefixContinuation) {
+        if (pendingReleaseRef.current) {
+          pendingReleaseRef.current = false
+          cleanupTokenizersRef.current(callerIdRef.current)
+        }
+        return
+      }
     }
 
-    const currentContent = lines.slice(0, targetCount).join('\n').trimEnd()
     if (!processingRef.current && prevHighlighted !== null && currentContent === prevHighlighted) {
       if (pendingReleaseRef.current) {
         pendingReleaseRef.current = false

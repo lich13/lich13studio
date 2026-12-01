@@ -1,5 +1,4 @@
 import { loggerService } from '@logger'
-import i18n from '@renderer/i18n'
 
 const logger = loggerService.withContext('Utils:image')
 
@@ -32,164 +31,9 @@ export const compressImage = async (file: File): Promise<File> => {
 }
 
 /**
- * 捕获指定元素的图像数据。
- * @param elRef 元素的引用
- * @returns Promise<string | undefined> 图像数据 URL，如果失败则返回 undefined
- */
-export async function captureElement(elRef: React.RefObject<HTMLElement>) {
-  if (elRef.current) {
-    try {
-      const htmlToImage = await import('html-to-image')
-      const canvas = await htmlToImage.toCanvas(elRef.current)
-      const imageData = canvas.toDataURL('image/png')
-      return imageData
-    } catch (error) {
-      logger.error('Error capturing element:', error as Error)
-      return Promise.reject()
-    }
-  }
-  return Promise.resolve(undefined)
-}
-
-/**
- * 捕获可滚动元素的完整内容图像。
- * @param elRef 可滚动元素的引用
- * @returns Promise<HTMLCanvasElement | undefined> 捕获的画布对象，如果失败则返回 undefined
- */
-export const captureScrollable = async (elRef: React.RefObject<HTMLElement | null>) => {
-  if (elRef.current) {
-    try {
-      const el = elRef.current
-
-      // Save original styles
-      const originalStyle = {
-        height: el.style.height,
-        maxHeight: el.style.maxHeight,
-        overflow: el.style.overflow,
-        position: el.style.position
-      }
-
-      const originalScrollTop = el.scrollTop
-
-      // Hide scrollbars during capture
-      el.classList.add('hide-scrollbar')
-
-      // Modify styles to show full content
-      el.style.height = 'auto'
-      el.style.maxHeight = 'none'
-      el.style.overflow = 'visible'
-      el.style.position = 'static'
-
-      // calculate the size of the element
-      const totalWidth = el.scrollWidth
-      const totalHeight = el.scrollHeight
-
-      // check if the size of the element is too large
-      const MAX_ALLOWED_DIMENSION = 32767 // the maximum allowed pixel size
-      if (totalHeight > MAX_ALLOWED_DIMENSION || totalWidth > MAX_ALLOWED_DIMENSION) {
-        // restore the original styles
-        el.style.height = originalStyle.height
-        el.style.maxHeight = originalStyle.maxHeight
-        el.style.overflow = originalStyle.overflow
-        el.style.position = originalStyle.position
-
-        // restore the original scroll position
-        setTimeout(() => {
-          el.scrollTop = originalScrollTop
-        }, 0)
-
-        window.toast.error(i18n.t('message.error.dimension_too_large'))
-        return Promise.reject()
-      }
-
-      const filterHiddenElements = (node: Node) => {
-        if (node instanceof HTMLElement) {
-          if (node.style.display === 'none') {
-            return false
-          }
-          if (window.getComputedStyle(node).display === 'none') {
-            return false
-          }
-        }
-        return true
-      }
-
-      const htmlToImage = await import('html-to-image')
-      const canvas = await new Promise<HTMLCanvasElement>((resolve, reject) => {
-        htmlToImage
-          .toCanvas(el, {
-            filter: filterHiddenElements,
-            backgroundColor: getComputedStyle(el).getPropertyValue('--color-background'),
-            cacheBust: true,
-            pixelRatio: window.devicePixelRatio,
-            skipAutoScale: true,
-            canvasWidth: el.scrollWidth,
-            canvasHeight: el.scrollHeight,
-            style: {
-              backgroundColor: getComputedStyle(el).backgroundColor,
-              color: getComputedStyle(el).color
-            }
-          })
-          .then((canvas) => resolve(canvas))
-          .catch((error) => reject(error))
-      })
-
-      // Restore original styles
-      el.style.height = originalStyle.height
-      el.style.maxHeight = originalStyle.maxHeight
-      el.style.overflow = originalStyle.overflow
-      el.style.position = originalStyle.position
-
-      const imageData = canvas
-
-      // Restore original scroll position
-      setTimeout(() => {
-        el.scrollTop = originalScrollTop
-      }, 0)
-
-      return imageData
-    } catch (error) {
-      logger.error('Error capturing scrollable element:', error as Error)
-      throw error
-    } finally {
-      // Remove scrollbar hiding class
-      elRef.current?.classList.remove('hide-scrollbar')
-    }
-  }
-
-  return Promise.resolve(undefined)
-}
-
-/**
- * 将可滚动元素的图像数据转换为 Data URL 格式。
- * @param elRef 可滚动元素的引用
- * @returns Promise<string | undefined> 图像数据 URL，如果失败则返回 undefined
- */
-export const captureScrollableAsDataURL = async (elRef: React.RefObject<HTMLElement | null>) => {
-  return captureScrollable(elRef).then((canvas) => {
-    if (canvas) {
-      return canvas.toDataURL('image/png')
-    }
-    return Promise.resolve(undefined)
-  })
-}
-
-/**
- * 将可滚动元素的图像数据转换为 Blob 格式。
- * @param elRef 可滚动元素的引用
- * @param func Blob 回调函数
- * @returns Promise<void> 处理结果
- */
-export const captureScrollableAsBlob = async (elRef: React.RefObject<HTMLElement | null>, func: BlobCallback) => {
-  await captureScrollable(elRef).then((canvas) => {
-    canvas?.toBlob(func, 'image/png')
-  })
-}
-
-/**
  * 捕获 iframe 内部文档的完整内容快照
  */
-export async function captureScrollableIframe(
+async function captureScrollableIframe(
   iframeRef: React.RefObject<HTMLIFrameElement | null>
 ): Promise<HTMLCanvasElement | undefined> {
   const iframe = iframeRef.current
@@ -415,7 +259,7 @@ export const captureScrollableIframeAsBlob = async (
  * @param scale 缩放比例
  * @returns {Promise<HTMLCanvasElement>} 转换后的 Canvas 元素
  */
-export const svgToCanvas = (svgElement: SVGElement, scale = 3): Promise<HTMLCanvasElement> => {
+const svgToCanvas = (svgElement: SVGElement, scale = 3): Promise<HTMLCanvasElement> => {
   // 获取 SVG 尺寸信息
   const viewBox = svgElement.getAttribute('viewBox')?.split(' ').map(Number) || []
   const rect = svgElement.getBoundingClientRect()

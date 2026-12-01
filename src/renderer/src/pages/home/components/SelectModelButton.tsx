@@ -1,5 +1,4 @@
 import ModelProviderSelect from '@renderer/components/ModelProviderSelect'
-import { isLocalAi } from '@renderer/config/env'
 import { useAssistant } from '@renderer/hooks/useAssistant'
 import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { useAppSelector } from '@renderer/store'
@@ -9,7 +8,6 @@ import { assistantModelSelection, selectionModelReference } from '@shared/modelP
 export default function SelectModelButton({ assistant }: { assistant: Assistant }) {
   const { updateAssistant } = useAssistant(assistant.id)
   const llm = useAppSelector((state) => state.llm)
-  if (isLocalAi) return null
   return (
     <ModelProviderSelect
       compact

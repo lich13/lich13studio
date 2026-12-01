@@ -4,12 +4,13 @@ import { useAssistantPresets } from '@renderer/hooks/useAssistantPresets'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { createAssistantFromAgent } from '@renderer/services/AssistantService'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { Assistant, AssistantPreset } from '@renderer/types'
 import { uuid } from '@renderer/utils'
 import type { InputRef } from 'antd'
-import { Divider, Input, Modal, Tag } from 'antd'
+import { Button, Divider, Input, Modal, Tag } from 'antd'
 import take from 'lodash/take'
-import { Search } from 'lucide-react'
+import { Search, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
@@ -146,25 +147,27 @@ const PopupContainer: React.FC<Props> = ({ resolve }) => {
   }
 
   useEffect(() => {
-    if (!open) return
+    if (!open || runtimeCapabilities.android) return
 
     const timer = setTimeout(() => inputRef.current?.focus(), 0)
     return () => clearTimeout(timer)
   }, [open])
 
+  const isMobile = runtimeCapabilities.android
+
   return (
     <Modal
-      centered
+      centered={!isMobile}
       open={open}
       onCancel={onCancel}
       afterClose={onClose}
       transitionName="animation-move-down"
       styles={{
         content: {
-          borderRadius: 20,
+          borderRadius: isMobile ? 0 : 20,
           padding: 0,
           overflow: 'hidden',
-          paddingBottom: 20
+          paddingBottom: isMobile ? 0 : 20
         },
         body: {
           padding: 0
@@ -172,7 +175,7 @@ const PopupContainer: React.FC<Props> = ({ resolve }) => {
       }}
       closeIcon={null}
       footer={null}>
-      <HStack style={{ padding: '0 12px', marginTop: 5 }}>
+      <HStack style={{ padding: '0 12px', marginTop: 5, alignItems: 'center' }}>
         <Input
           prefix={
             <SearchIcon>
@@ -184,11 +187,12 @@ const PopupContainer: React.FC<Props> = ({ resolve }) => {
           value={searchText}
           onChange={(e) => setSearchText(e.target.value)}
           allowClear
-          autoFocus
+          autoFocus={!isMobile}
           style={{ paddingLeft: 0 }}
           variant="borderless"
           size="middle"
         />
+        {isMobile && <Button type="text" aria-label={t('common.close')} icon={<X size={18} />} onClick={onCancel} />}
       </HStack>
       <Divider style={{ margin: 0, marginTop: 4, borderBlockStartWidth: 0.5 }} />
       <Container ref={containerRef}>

@@ -134,9 +134,6 @@ export class DexieMessageDataSource {
   }> {
     try {
       const topic = await db.topics.get(topicId)
-      if (!topic) {
-        await db.topics.add({ id: topicId, messages: [] })
-      }
       const messages = topic?.messages || []
 
       if (messages.length === 0) {
@@ -185,14 +182,10 @@ export class DexieMessageDataSource {
           await db.message_blocks.bulkPut(blocks)
         }
 
-        let topic = await db.topics.get(topicId)
+        const topic = await db.topics.get(topicId)
         if (!topic) {
-          await db.topics.add({ id: topicId, messages: [] })
-          topic = await db.topics.get(topicId)
-        }
-
-        if (!topic) {
-          throw new Error(`Failed to create topic ${topicId}`)
+          await db.topics.put({ id: topicId, messages: [messageWithBlocks] })
+          return
         }
 
         const updatedMessages = [...(topic.messages || [])]
@@ -206,7 +199,7 @@ export class DexieMessageDataSource {
           updatedMessages.push(messageWithBlocks)
         }
 
-        await db.topics.update(topicId, { messages: updatedMessages })
+        await db.topics.put({ ...topic, messages: updatedMessages })
       })
 
       store.dispatch(updateTopicUpdatedAt({ topicId }))
@@ -233,34 +226,72 @@ export class DexieMessageDataSource {
     }
   }
 
-  async updateMessageAndBlocks(
-    topicId: string,
-    messageUpdates: Partial<Message> & Pick<Message, 'id'>,
-    blocksToUpdate: MessageBlock[]
-  ): Promise<void> {
+  async updateMessages(topicId: string, updatesByMessageId: ReadonlyMap<string, Partial<Message>>): Promise<void> {
+    if (updatesByMessageId.size === 0) return
     try {
-      await db.transaction('rw', db.topics, db.message_blocks, async () => {
-        if (blocksToUpdate.length > 0) {
-          await db.message_blocks.bulkPut(blocksToUpdate)
-        }
-
-        const keysToUpdate = Object.keys(messageUpdates).filter((key) => key !== 'id' && key !== 'topicId')
-        if (keysToUpdate.length > 0) {
-          const topic = await db.topics.get(topicId)
-          if (!topic?.messages) return
-          const messageIndex = topic.messages.findIndex((m) => m.id === messageUpdates.id)
-          if (messageIndex === -1) return
-          const updatedMessages = [...topic.messages]
-          const nextMsg = { ...updatedMessages[messageIndex] }
-          keysToUpdate.forEach((key) => {
-            ;(nextMsg as any)[key] = (messageUpdates as any)[key]
-          })
-          updatedMessages[messageIndex] = nextMsg
+      await db.transaction('rw', db.topics, async () => {
+        const topic = await db.topics.get(topicId)
+        if (!topic?.messages) return
+        let changed = false
+        const updatedMessages = topic.messages.map((message) => {
+          const updates = updatesByMessageId.get(message.id)
+          if (!updates) return message
+          changed = true
+          return { ...message, ...updates }
+        })
+        if (changed) {
           await db.topics.put({ ...topic, messages: updatedMessages })
         }
       })
     } catch (error) {
-      logger.error(`Failed to update message and blocks for ${messageUpdates.id}:`, error as Error)
+      logger.error(`Failed to batch update messages in topic ${topicId}:`, error as Error)
+      throw error
+    }
+  }
+
+  async updateMessageAndBlocks(
+    topicId: string,
+    messageUpdates: (Partial<Message> & Pick<Message, 'id'>) | null,
+    blocksToUpdate: MessageBlock[]
+  ): Promise<boolean> {
+    try {
+      let persisted = false
+      await db.transaction('rw', db.topics, db.message_blocks, async () => {
+        const topic = await db.topics.get(topicId)
+        if (!topic?.messages) return
+
+        if (messageUpdates) {
+          const messageIndex = topic.messages.findIndex((m) => m.id === messageUpdates.id)
+          if (messageIndex === -1) return
+
+          if (blocksToUpdate.length > 0) {
+            await db.message_blocks.bulkPut(blocksToUpdate)
+            persisted = true
+          }
+
+          const keysToUpdate = Object.keys(messageUpdates).filter((key) => key !== 'id' && key !== 'topicId')
+          if (keysToUpdate.length > 0) {
+            const updatedMessages = [...topic.messages]
+            const nextMsg = { ...updatedMessages[messageIndex] }
+            keysToUpdate.forEach((key) => {
+              ;(nextMsg as Record<string, unknown>)[key] = (messageUpdates as Record<string, unknown>)[key]
+            })
+            updatedMessages[messageIndex] = nextMsg
+            await db.topics.put({ ...topic, messages: updatedMessages })
+            persisted = true
+          }
+        } else if (blocksToUpdate.length > 0) {
+          const existingMessageIds = new Set(topic.messages.map((m) => m.id))
+          const validBlocks = blocksToUpdate.filter((block) => existingMessageIds.has(block.messageId))
+          if (validBlocks.length > 0) {
+            await db.message_blocks.bulkPut(validBlocks)
+            persisted = true
+          }
+        }
+      })
+      return persisted
+    } catch (error) {
+      logger.error(`Failed to update message and blocks for ${messageUpdates?.id ?? topicId}:`, error as Error)
       throw error
     }
   }

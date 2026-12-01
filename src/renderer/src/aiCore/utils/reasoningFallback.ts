@@ -49,14 +49,12 @@ const contentTypes = new Set([
   ChunkType.TEXT_COMPLETE,
   ChunkType.THINKING_DELTA,
   ChunkType.THINKING_COMPLETE,
-  ChunkType.TOOL_CREATED,
   ChunkType.TOOL_PENDING,
   ChunkType.TOOL_IN_PROGRESS,
   ChunkType.TOOL_STREAMING,
   ChunkType.TOOL_COMPLETE,
   ChunkType.EXTERNEL_TOOL_COMPLETE,
-  ChunkType.IMAGE_COMPLETE,
-  ChunkType.AUDIO_DELTA
+  ChunkType.IMAGE_COMPLETE
 ])
 export function chunkHasContent(chunk: Chunk): boolean {
   return contentTypes.has(chunk.type) && (!('text' in chunk) || Boolean(chunk.text))

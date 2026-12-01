@@ -4,7 +4,7 @@ import i18n from '@renderer/i18n'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
 import { NotificationService } from '@renderer/services/NotificationService'
 import { estimateMessagesUsage } from '@renderer/services/TokenService'
-import { isTodoWriteBlock, updateOneBlock } from '@renderer/store/messageBlock'
+import { updateOneBlock } from '@renderer/store/messageBlock'
 import { selectMessagesForTopic } from '@renderer/store/newMessage'
 import { newMessagesActions } from '@renderer/store/newMessage'
 import type { Assistant } from '@renderer/types'
@@ -36,6 +36,7 @@ interface BaseCallbacksDependencies {
   saveUpdatesToDB: any
   assistant: Assistant
   getCurrentThinkingInfo?: () => { blockId: string | null; millsec: number }
+  isStreamActive?: () => boolean
 }
 
 export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
@@ -47,8 +48,11 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
     assistantMsgId,
     saveUpdatesToDB,
     assistant,
-    getCurrentThinkingInfo
+    getCurrentThinkingInfo,
+    isStreamActive
   } = deps
+
+  const isStaleStream = () => Boolean(isStreamActive && !isStreamActive())
 
   const notificationService = NotificationService.getInstance()
 
@@ -78,50 +82,6 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
 
     // 最后的备选方案：从 blockManager 获取占位符块ID
     return blockManager.initialPlaceholderBlockId
-  }
-
-  /**
-   * Mark in_progress todos as completed when stream ends,
-   * since the model will no longer update them.
-   */
-  const cleanupInProgressTodos = (): string[] => {
-    const currentMessage = getState().messages.entities[assistantMsgId]
-    if (!currentMessage) return []
-
-    const allBlockRefs = findAllBlocks(currentMessage)
-    const blockState = getState().messageBlocks
-    const cleanedBlockIds: string[] = []
-
-    for (const blockRef of allBlockRefs) {
-      const block = blockState.entities[blockRef.id]
-      if (!isTodoWriteBlock(block)) continue
-
-      const toolResponse = block.metadata.rawMcpToolResponse
-      const todos = toolResponse.arguments.todos
-      if (!todos.some((todo) => todo.status === 'in_progress')) continue
-
-      const updatedTodos = todos.map((todo) =>
-        todo.status === 'in_progress' ? { ...todo, status: 'completed' as const } : todo
-      )
-
-      dispatch(
-        updateOneBlock({
-          id: block.id,
-          changes: {
-            metadata: {
-              ...block.metadata,
-              rawMcpToolResponse: {
-                ...toolResponse,
-                arguments: { todos: updatedTodos }
-              }
-            }
-          }
-        })
-      )
-      cleanedBlockIds.push(block.id)
-    }
-
-    return cleanedBlockIds
   }
 
   const finalizeDanglingThinkingBlocks = (): string[] => {
@@ -193,6 +153,7 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
           channel: 'system'
         })
       }
+      if (isStaleStream()) return
 
       const possibleBlockId = findBlockIdForCompletion()
 
@@ -281,12 +242,9 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
         }
       }
 
-      // Mark in_progress todos as completed since stream ended
-      const todoCleanupIds = cleanupInProgressTodos()
-      updatedBlockIds.push(...todoCleanupIds)
-
       const errorBlock = createErrorBlock(assistantMsgId, serializableError, { status: MessageBlockStatus.SUCCESS })
       await blockManager.handleBlockTransition(errorBlock, MessageBlockType.ERROR)
+      if (isStaleStream()) return
       const messageErrorUpdate = {
         status: isErrorTypeAbort ? AssistantMessageStatus.PAUSED : AssistantMessageStatus.ERROR
       }
@@ -358,6 +316,7 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
             source: 'assistant',
             channel: 'system'
           })
+          if (isStaleStream()) return
         }
 
         // 更新topic的name
@@ -366,17 +325,72 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
         // 处理usage估算
         // For OpenRouter, always use the accurate usage data from API, don't estimate
         const isOpenRouter = assistant.model?.provider === 'openrouter'
-        if (
-          !isOpenRouter &&
-          response &&
-          (response.usage?.total_tokens === 0 ||
-            response?.usage?.prompt_tokens === 0 ||
-            response?.usage?.completion_tokens === 0)
-        ) {
-          const usage = await estimateMessagesUsage({ assistant, messages: finalContextWithAssistant })
-          response.usage = usage
+        if (!isOpenRouter && response) {
+          const reported = response.usage
+          const hasPrompt =
+            typeof reported?.prompt_tokens === 'number' &&
+            Number.isFinite(reported.prompt_tokens) &&
+            reported.prompt_tokens >= 0
+          const hasCompletion =
+            typeof reported?.completion_tokens === 'number' &&
+            Number.isFinite(reported.completion_tokens) &&
+            reported.completion_tokens >= 0
+          const hasTotal =
+            typeof reported?.total_tokens === 'number' &&
+            Number.isFinite(reported.total_tokens) &&
+            reported.total_tokens >= 0
+
+          if (!reported || (!hasPrompt && !hasCompletion && !hasTotal)) {
+            const estimated = await estimateMessagesUsage({ assistant, messages: finalContextWithAssistant })
+            response = {
+              ...response,
+              usage: estimated
+            }
+          } else if (!hasPrompt || !hasCompletion || !hasTotal) {
+            if (hasPrompt && hasCompletion && !hasTotal) {
+              response = {
+                ...response,
+                usage: {
+                  ...reported,
+                  total_tokens: reported.prompt_tokens + reported.completion_tokens
+                }
+              }
+            } else if (hasTotal && hasPrompt && !hasCompletion) {
+              response = {
+                ...response,
+                usage: {
+                  ...reported,
+                  completion_tokens: Math.max(0, reported.total_tokens - reported.prompt_tokens)
+                }
+              }
+            } else if (hasTotal && hasCompletion && !hasPrompt) {
+              response = {
+                ...response,
+                usage: {
+                  ...reported,
+                  prompt_tokens: Math.max(0, reported.total_tokens - reported.completion_tokens)
+                }
+              }
+            } else {
+              const estimated = await estimateMessagesUsage({ assistant, messages: finalContextWithAssistant })
+              const prompt_tokens = hasPrompt ? reported.prompt_tokens : estimated.prompt_tokens
+              const completion_tokens = hasCompletion ? reported.completion_tokens : estimated.completion_tokens
+              const total_tokens = hasTotal ? reported.total_tokens : prompt_tokens + completion_tokens
+              response = {
+                ...response,
+                usage: {
+                  ...reported,
+                  prompt_tokens,
+                  completion_tokens,
+                  total_tokens
+                }
+              }
+            }
+          }
         }
       }
+
+      if (isStaleStream()) return
 
       if (response && response.metrics) {
         if (response.metrics.completion_tokens === 0 && response.usage?.completion_tokens) {
@@ -390,11 +404,8 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
         }
       }
 
-      // Mark in_progress todos as completed since stream ended
-      const todoCleanupIds = cleanupInProgressTodos()
       const finalizedThinkingBlockIds = status === 'success' ? finalizeDanglingThinkingBlocks() : []
-      const todoBlocksToSave = todoCleanupIds
-        .concat(finalizedThinkingBlockIds)
+      const finalizedBlocksToSave = finalizedThinkingBlockIds
         .map((id) => getState().messageBlocks.entities[id])
         .filter(Boolean) as MessageBlock[]
 
@@ -406,7 +417,7 @@ export const createBaseCallbacks = (deps: BaseCallbacksDependencies) => {
           updates: messageUpdates
         })
       )
-      await saveUpdatesToDB(assistantMsgId, topicId, messageUpdates, todoBlocksToSave)
+      await saveUpdatesToDB(assistantMsgId, topicId, messageUpdates, finalizedBlocksToSave)
 
       void EventEmitter.emit(EVENT_NAMES.MESSAGE_COMPLETE, { id: assistantMsgId, topicId, status })
       logger.debug('onComplete finished')

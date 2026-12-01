@@ -35,7 +35,7 @@ const addClipboardFile = async (
   setFiles: (updater: (prevFiles: FileMetadata[]) => FileMetadata[]) => void
 ): Promise<boolean> => {
   const filePath = window.api.file.getPathForFile(file)
-  const isAnonymousMemoryFile = filePath?.startsWith('memory://pending/') && getFileExtension(filePath) === '.'
+  const isAnonymousMemoryFile = filePath?.startsWith('memory://') && getFileExtension(filePath) === '.'
 
   if (filePath && !isAnonymousMemoryFile) {
     if (!extensionSet.has(getFileExtension(filePath)) || !(await isSupportedFile(filePath, extensionSet))) {
@@ -109,10 +109,10 @@ export const handlePaste = async (
   event: ClipboardEvent,
   supportExts: string[],
   setFiles: (updater: (prevFiles: FileMetadata[]) => FileMetadata[]) => void,
-  setText?: (text: string) => void,
+  _setText?: (text: string) => void,
   pasteLongTextAsFile?: boolean,
   pasteLongTextThreshold?: number,
-  text?: string,
+  _text?: string,
   resizeTextArea?: () => void,
   t?: (key: string) => string
 ): Promise<boolean> => {
@@ -172,7 +172,6 @@ export const handlePaste = async (
         const selectedFile = await window.api.file.get(tempFilePath)
         if (selectedFile) {
           setFiles((prevFiles) => [...prevFiles, selectedFile])
-          if (setText && text) setText(text) // 保持输入框内容不变
           if (resizeTextArea) setTimeout(() => resizeTextArea(), 50)
         }
         return true

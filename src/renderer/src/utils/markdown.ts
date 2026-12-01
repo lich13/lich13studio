@@ -97,29 +97,120 @@ const processMathDelimiters = (content: string, openDelim: string, closeDelim: s
   return parts.join('')
 }
 
+const protectCodeSegments = (text: string, protectedItems: string[]): string => {
+  if (!text.includes('`')) {
+    return text
+  }
+  const parts: string[] = []
+  let lastAppend = 0
+  let pos = 0
+  let noMoreTripleTicks = false
+  let noMoreSingleTicks = false
+
+  while (pos < text.length) {
+    const tickIdx = text.indexOf('`', pos)
+    if (tickIdx === -1) break
+
+    if (text.startsWith('```', tickIdx)) {
+      if (noMoreTripleTicks) {
+        pos = tickIdx + 3
+        continue
+      }
+      const closeIdx = text.indexOf('```', tickIdx + 3)
+      if (closeIdx === -1) {
+        noMoreTripleTicks = true
+        pos = tickIdx + 3
+        continue
+      }
+      const end = closeIdx + 3
+      const index = protectedItems.length
+      protectedItems.push(text.slice(tickIdx, end))
+      parts.push(text.slice(lastAppend, tickIdx), `__CHERRY_STUDIO_PROTECTED_${index}__`)
+      lastAppend = end
+      pos = end
+      continue
+    }
+
+    if (noMoreSingleTicks) {
+      pos = tickIdx + 1
+      continue
+    }
+    const closeIdx = text.indexOf('`', tickIdx + 1)
+    if (closeIdx === -1) {
+      noMoreSingleTicks = true
+      break
+    }
+    const end = closeIdx + 1
+    const index = protectedItems.length
+    protectedItems.push(text.slice(tickIdx, end))
+    parts.push(text.slice(lastAppend, tickIdx), `__CHERRY_STUDIO_PROTECTED_${index}__`)
+    lastAppend = end
+    pos = end
+  }
+
+  if (lastAppend === 0) return text
+  if (lastAppend < text.length) parts.push(text.slice(lastAppend))
+  return parts.join('')
+}
+
+const protectMarkdownLinks = (text: string, protectedItems: string[]): string => {
+  if (!text.includes('](')) {
+    return text
+  }
+
+  const openStack: number[] = []
+  const ranges: Array<[number, number]> = []
+  let noMoreCloseParen = false
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i)
+    if (ch === 91) {
+      // '['
+      openStack.push(i)
+    } else if (ch === 93) {
+      // ']'
+      if (openStack.length === 0) continue
+      const start = openStack.pop()!
+      if (!noMoreCloseParen && i + 1 < text.length && text.charCodeAt(i + 1) === 40) {
+        // ']('
+        const closeParen = text.indexOf(')', i + 2)
+        if (closeParen === -1) {
+          noMoreCloseParen = true
+        } else {
+          while (ranges.length > 0 && ranges[ranges.length - 1][0] >= start) {
+            ranges.pop()
+          }
+          ranges.push([start, closeParen + 1])
+          openStack.length = 0
+          i = closeParen
+        }
+      }
+    }
+  }
+
+  if (ranges.length === 0) return text
+
+  const parts: string[] = []
+  let lastAppend = 0
+  for (const [start, end] of ranges) {
+    const index = protectedItems.length
+    protectedItems.push(text.slice(start, end))
+    parts.push(text.slice(lastAppend, start), `__CHERRY_STUDIO_PROTECTED_${index}__`)
+    lastAppend = end
+  }
+  if (lastAppend < text.length) parts.push(text.slice(lastAppend))
+  return parts.join('')
+}
+
 export const processLatexBrackets = (text: string) => {
   // 没有 LaTeX 模式直接返回
   if (!hasPotentialLatexDelimiters(text)) {
     return text
   }
 
-  // 保护代码块和链接
+  // 线性扫描保护代码块和链接（避免嵌套量词 ReDoS）
   const protectedItems: string[] = []
-  let processedContent = text
-
-  processedContent = processedContent
-    // 保护代码块（包括多行代码块和行内代码）
-    .replace(/(```[\s\S]*?```|`[^`]*`)/g, (match) => {
-      const index = protectedItems.length
-      protectedItems.push(match)
-      return `__CHERRY_STUDIO_PROTECTED_${index}__`
-    })
-    // 保护链接 [text](url)
-    .replace(/\[([^[\]]*(?:\[[^\]]*\][^[\]]*)*)\]\([^)]*?\)/g, (match) => {
-      const index = protectedItems.length
-      protectedItems.push(match)
-      return `__CHERRY_STUDIO_PROTECTED_${index}__`
-    })
+  const processedContent = protectMarkdownLinks(protectCodeSegments(text, protectedItems), protectedItems)
 
   // 先处理块级公式，再处理内联公式
   let result = processMathDelimiters(processedContent, '\\[', '\\]', '$$')
@@ -310,9 +401,112 @@ export const markdownToPlainText = (markdown: string): string => {
  * - 输入: `![image](data:image/png;base64,iVBORw0...)`
  * - 输出: `![image](image_url)`
  */
+const isWhitespaceCode = (code: number): boolean =>
+  code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11
+
+const isBase64BodyChar = (code: number): boolean =>
+  (code >= 65 && code <= 90) || // A-Z
+  (code >= 97 && code <= 122) || // a-z
+  (code >= 48 && code <= 57) || // 0-9
+  code === 43 || // +
+  code === 47 || // /
+  code === 61 || // =
+  code === 95 // _
+
+const isImageSubtypeChar = (code: number): boolean =>
+  (code >= 65 && code <= 90) ||
+  (code >= 97 && code <= 122) ||
+  (code >= 48 && code <= 57) ||
+  code === 43 || // +
+  code === 45 || // -
+  code === 46 || // .
+  code === 95 // _
+
 export const purifyMarkdownImages = (markdown: string): string => {
-  return markdown.replace(
-    /(!\[[^\]]*\]\()\s*data:image\/[\w+.-]+;base64\s*,[\w+/=]+(?:\s*[\w+/=]+)*\s*\)/gi,
-    '$1image_url)'
-  )
+  if (!markdown || !markdown.includes('![')) {
+    return markdown
+  }
+
+  const len = markdown.length
+  const parts: string[] = []
+  let lastAppend = 0
+  let pos = 0
+
+  while (pos < len) {
+    const bangIdx = markdown.indexOf('![', pos)
+    if (bangIdx === -1) break
+
+    const closeBracketIdx = markdown.indexOf(']', bangIdx + 2)
+    if (closeBracketIdx === -1) break
+
+    if (closeBracketIdx + 1 >= len || markdown.charCodeAt(closeBracketIdx + 1) !== 40) {
+      pos = closeBracketIdx + 1
+      continue
+    }
+
+    const urlStart = closeBracketIdx + 2
+    let cursor = urlStart
+    while (cursor < len && isWhitespaceCode(markdown.charCodeAt(cursor))) {
+      cursor += 1
+    }
+
+    // Match case-insensitive `data:image/`
+    if (markdown.slice(cursor, cursor + 11).toLowerCase() !== 'data:image/') {
+      pos = cursor
+      continue
+    }
+    cursor += 11
+
+    const subtypeStart = cursor
+    while (cursor < len && isImageSubtypeChar(markdown.charCodeAt(cursor))) {
+      cursor += 1
+    }
+    if (cursor === subtypeStart) {
+      pos = cursor
+      continue
+    }
+
+    if (markdown.slice(cursor, cursor + 7).toLowerCase() !== ';base64') {
+      pos = cursor
+      continue
+    }
+    cursor += 7
+
+    while (cursor < len && isWhitespaceCode(markdown.charCodeAt(cursor))) {
+      cursor += 1
+    }
+    if (cursor >= len || markdown.charCodeAt(cursor) !== 44) {
+      // ','
+      pos = cursor
+      continue
+    }
+    cursor += 1
+
+    let hasBase64Char = false
+    while (cursor < len) {
+      const code = markdown.charCodeAt(cursor)
+      if (isBase64BodyChar(code)) {
+        hasBase64Char = true
+        cursor += 1
+      } else if (isWhitespaceCode(code)) {
+        cursor += 1
+      } else {
+        break
+      }
+    }
+
+    if (hasBase64Char && cursor < len && markdown.charCodeAt(cursor) === 41) {
+      // ')'
+      parts.push(markdown.slice(lastAppend, urlStart), 'image_url)')
+      lastAppend = cursor + 1
+      pos = cursor + 1
+    } else {
+      // Advance past the scanned payload so unclosed base64 payloads never rescan quadratically
+      pos = Math.max(urlStart, cursor)
+    }
+  }
+
+  if (lastAppend === 0) return markdown
+  if (lastAppend < len) parts.push(markdown.slice(lastAppend))
+  return parts.join('')
 }

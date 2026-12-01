@@ -76,45 +76,44 @@ const MermaidPreview = ({
   })
 
   /**
-   * 监听可见性变化，用于触发重新渲染。
-   * 这是为了解决 `MessageGroup` 组件的 `fold` 布局中被 `display: none` 隐藏的图标无法正确渲染的问题。
-   * 监听时向上遍历到第一个有 `fold` className 的父节点为止（也就是目前的 `MessageWrapper`）。
-   * FIXME: 将来 mermaid-js 修复此问题后可以移除这里的相关逻辑。
+   * 监听可见性与尺寸变化（处理 fold 隐藏及视口外懒渲染），替代祖先链 MutationObserver 强制回流。
    */
   useEffect(() => {
-    if (!containerRef.current) return
+    const element = containerRef.current
+    if (!element) return
 
-    const checkVisibility = () => {
-      const element = containerRef.current
-      if (!element) return
-
-      const currentlyVisible = element.offsetParent !== null && element.offsetWidth > 0 && element.offsetHeight > 0
-      setIsVisible(currentlyVisible)
+    let intersecting = typeof IntersectionObserver === 'undefined'
+    let hasSize = element.getBoundingClientRect().width > 0
+    const syncVisibility = () => {
+      setIsVisible(intersecting && hasSize)
     }
+    syncVisibility()
 
-    // 初始检查
-    checkVisibility()
+    const io =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              intersecting = entries.some((entry) => entry.isIntersecting)
+              syncVisibility()
+            },
+            { rootMargin: '120px 0px' }
+          )
+        : null
+    io?.observe(element)
 
-    const observer = new MutationObserver(() => {
-      checkVisibility()
-    })
-
-    let targetElement = containerRef.current.parentElement
-    while (targetElement) {
-      observer.observe(targetElement, {
-        attributes: true,
-        attributeFilter: ['class', 'style']
-      })
-
-      if (targetElement.className?.includes('fold')) {
-        break
-      }
-
-      targetElement = targetElement.parentElement
-    }
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const rect = entries[0]?.contentRect
+            hasSize = Boolean(rect && rect.width > 0)
+            syncVisibility()
+          })
+        : null
+    ro?.observe(element)
 
     return () => {
-      observer.disconnect()
+      io?.disconnect()
+      ro?.disconnect()
     }
   }, [containerRef])
 

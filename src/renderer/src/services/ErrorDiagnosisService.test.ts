@@ -23,7 +23,7 @@ describe('diagnoseError', () => {
     vi.unstubAllGlobals()
   })
 
-  it('classifies known errors locally and uses the requested language', async () => {
+  it('classifies known errors locally and uses the requested language', () => {
     const error = {
       name: 'FixtureError',
       message: 'Unauthorized fixture response',
@@ -31,8 +31,8 @@ describe('diagnoseError', () => {
       statusCode: 401
     }
 
-    const english = await diagnoseError(error, 'en-US', { providerName: 'fixture-provider', modelId: 'fixture-model' })
-    const chinese = await diagnoseError(error, 'zh-CN', { providerName: 'fixture-provider', modelId: 'fixture-model' })
+    const english = diagnoseError(error, 'en-US', { providerName: 'fixture-provider', modelId: 'fixture-model' })
+    const chinese = diagnoseError(error, 'zh-CN', { providerName: 'fixture-provider', modelId: 'fixture-model' })
 
     expect(english).toEqual({
       summary: 'en-US:error.diagnosis.auth',
@@ -52,7 +52,7 @@ describe('diagnoseError', () => {
     expect(mocks.providerLookup).not.toHaveBeenCalled()
   })
 
-  it('keeps unknown error bodies, endpoints, and keys out of the diagnosis result', async () => {
+  it('keeps unknown error bodies, endpoints, and keys out of the diagnosis result', () => {
     const responseBody = 'fixture-private-error-body'
     const endpoint = 'https://fixture.invalid/v1/responses?apiKey=fixture-query-key'
     const apiKey = 'fixture-api-key'
@@ -65,7 +65,7 @@ describe('diagnoseError', () => {
       apiKey
     }
 
-    const result = await diagnoseError(error, 'en-US')
+    const result = diagnoseError(error, 'en-US')
     const serializedResult = JSON.stringify(result)
 
     expect(result.category).toBe('unknown')

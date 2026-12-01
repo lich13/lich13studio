@@ -14,50 +14,48 @@ interface TextCallbacksDependencies {
   assistantMsgId: string
   getCitationBlockId: () => string | null
   getCitationBlockIdFromTool: () => string | null
-  handleCompactTextComplete?: (text: string, mainTextBlockId: string | null) => Promise<boolean>
 }
 
 export const createTextCallbacks = (deps: TextCallbacksDependencies) => {
-  const {
-    blockManager,
-    getState,
-    assistantMsgId,
-    getCitationBlockId,
-    getCitationBlockIdFromTool,
-    handleCompactTextComplete
-  } = deps
+  const { blockManager, getState, assistantMsgId, getCitationBlockId, getCitationBlockIdFromTool } = deps
 
   // 内部维护的状态
   let mainTextBlockId: string | null = null
   // Track thoughtSignature for Gemini thought signature persistence
   let currentThoughtSignature: string | undefined
 
+  const ensureMainTextBlock = async () => {
+    if (blockManager.hasInitialPlaceholder && blockManager.initialPlaceholderBlockId) {
+      const changes = {
+        type: MessageBlockType.MAIN_TEXT,
+        content: '',
+        status: MessageBlockStatus.STREAMING
+      }
+      mainTextBlockId = blockManager.initialPlaceholderBlockId
+      blockManager.smartBlockUpdate(mainTextBlockId, changes, MessageBlockType.MAIN_TEXT, false)
+    } else if (!mainTextBlockId) {
+      const newBlock = createMainTextBlock(assistantMsgId, '', {
+        status: MessageBlockStatus.STREAMING
+      })
+      mainTextBlockId = newBlock.id
+      await blockManager.handleBlockTransition(newBlock, MessageBlockType.MAIN_TEXT)
+    }
+  }
+
   return {
     getCurrentMainTextBlockId: () => mainTextBlockId,
-    onTextStart: async () => {
-      if (blockManager.hasInitialPlaceholder) {
-        const changes = {
-          type: MessageBlockType.MAIN_TEXT,
-          content: '',
-          status: MessageBlockStatus.STREAMING
-        }
-        mainTextBlockId = blockManager.initialPlaceholderBlockId!
-        blockManager.smartBlockUpdate(mainTextBlockId, changes, MessageBlockType.MAIN_TEXT, true)
-      } else if (!mainTextBlockId) {
-        const newBlock = createMainTextBlock(assistantMsgId, '', {
-          status: MessageBlockStatus.STREAMING
-        })
-        mainTextBlockId = newBlock.id
-        await blockManager.handleBlockTransition(newBlock, MessageBlockType.MAIN_TEXT)
-      }
-    },
+    onTextStart: ensureMainTextBlock,
 
     onTextChunk: async (text: string, providerMetadata?: ProviderMetadata) => {
+      if (!mainTextBlockId) {
+        await ensureMainTextBlock()
+      }
       const citationBlockId = getCitationBlockId() || getCitationBlockIdFromTool()
-      const citationBlockSource = citationBlockId
-        ? (getState().messageBlocks.entities[citationBlockId] as CitationMessageBlock).response?.source
+      const citationEntity = citationBlockId
+        ? (getState().messageBlocks.entities[citationBlockId] as CitationMessageBlock | undefined)
         : undefined
-      if (text) {
+      const citationBlockSource = citationEntity?.response?.source
+      if (text && mainTextBlockId) {
         const blockChanges: Partial<MessageBlock> = citationBlockId
           ? {
               content: text,
@@ -68,7 +66,7 @@ export const createTextCallbacks = (deps: TextCallbacksDependencies) => {
               content: text,
               status: MessageBlockStatus.STREAMING
             }
-        blockManager.smartBlockUpdate(mainTextBlockId!, blockChanges, MessageBlockType.MAIN_TEXT)
+        blockManager.smartBlockUpdate(mainTextBlockId, blockChanges, MessageBlockType.MAIN_TEXT)
       }
       // Collect thoughtSignature from providerMetadata for Gemini
       if (providerMetadata?.google?.thoughtSignature) {
@@ -87,9 +85,6 @@ export const createTextCallbacks = (deps: TextCallbacksDependencies) => {
           metadata: thoughtSignature ? { thoughtSignature } : undefined
         }
         blockManager.smartBlockUpdate(mainTextBlockId, changes, MessageBlockType.MAIN_TEXT, true)
-        if (handleCompactTextComplete) {
-          await handleCompactTextComplete(finalText, mainTextBlockId)
-        }
         // Clear thoughtSignature after block is complete
         currentThoughtSignature = undefined
         mainTextBlockId = null

@@ -1,16 +1,17 @@
 import { loggerService } from '@logger'
 import { CopyIcon, DeleteIcon, EditIcon, RefreshIcon } from '@renderer/components/Icons'
+import { MobileActionSheet, type MobileActionSheetItem } from '@renderer/components/mobile'
 import { isEmbeddingModel, isRerankModel, isVisionModel } from '@renderer/config/models'
-import type { MessageMenubarButtonId, MessageMenubarScope } from '@renderer/config/registry/messageMenubar'
-import { DEFAULT_MESSAGE_MENUBAR_SCOPE, getMessageMenubarConfig } from '@renderer/config/registry/messageMenubar'
+import type { MessageMenubarButtonId } from '@renderer/config/registry/messageMenubar'
+import { getMessageMenubarConfig } from '@renderer/config/registry/messageMenubar'
 import { useMessageEditing } from '@renderer/context/MessageEditingContext'
-import { useChatContext } from '@renderer/hooks/useChatContext'
+import { useMultiSelectActions } from '@renderer/hooks/useChatContext'
 import { useMessageOperations } from '@renderer/hooks/useMessageOperations'
-import { useMessageStyle, useSettings } from '@renderer/hooks/useSettings'
+import { useMessageStyle, useSetting } from '@renderer/hooks/useSettings'
 import { useTemporaryValue } from '@renderer/hooks/useTemporaryValue'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
 import { getMessageTitle } from '@renderer/services/MessagesService'
-import type { RootState } from '@renderer/store'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import store from '@renderer/store'
 import { messageBlocksSelectors } from '@renderer/store/messageBlock'
 import { selectMessagesForTopic } from '@renderer/store/newMessage'
@@ -28,7 +29,6 @@ import { AtSign, Check, FilePenLine, ListChecks, Menu, Save, Split, ThumbsUp, Up
 import type { Dispatch, FC, ReactNode, SetStateAction } from 'react'
 import { Fragment, memo, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useSelector } from 'react-redux'
 import styled from 'styled-components'
 
 import MessageTokens from './MessageTokens'
@@ -57,7 +57,7 @@ type MessageMenubarButtonContext = {
   confirmRegenerateMessage: boolean
   copied: boolean
   deleteMessage: MessageOperationsHandlers['deleteMessage']
-  dropdownItems: MenuProps['items']
+  dropdownRootAllowKeys?: string[]
   handleResendUserMessage: (messageUpdate?: Message) => Promise<void>
   isAssistantMessage: boolean
   isBubbleStyle: boolean
@@ -68,71 +68,333 @@ type MessageMenubarButtonContext = {
   onCopy: (e: React.MouseEvent) => void
   onEdit: () => void | Promise<void>
   onMentionModel: (e: React.MouseEvent) => void | Promise<void>
+  onNewBranch: () => void | Promise<void>
   onRegenerate: (e?: React.MouseEvent) => void | Promise<void>
   onUseful: (e: React.MouseEvent) => void
   setShowDeleteTooltip: Dispatch<SetStateAction<boolean>>
   showDeleteTooltip: boolean
   softHoverBg: boolean
   t: TFunction
+  toggleMultiSelectMode: (value: boolean) => void
+  topicName?: string
 }
 
 type MessageMenubarButtonRenderer = (ctx: MessageMenubarButtonContext) => ReactNode | null
+
+interface MoreMenuDropdownProps {
+  dropdownRootAllowKeys?: string[]
+  message: Message
+  onEdit: () => void | Promise<void>
+  onNewBranch: () => void | Promise<void>
+  softHoverBg: boolean
+  t: TFunction
+  toggleMultiSelectMode: (value: boolean) => void
+  topicName?: string
+}
+
+const MoreMenuDropdown: FC<MoreMenuDropdownProps> = memo(
+  ({ dropdownRootAllowKeys, message, onEdit, onNewBranch, softHoverBg, t, toggleMultiSelectMode, topicName }) => {
+    const [open, setOpen] = useState(false)
+    const exportMenuOptions = useSetting('exportMenuOptions')
+
+    const items = useMemo(() => {
+      if (!open) {
+        return []
+      }
+      const isEditable = findMainTextBlocks(message).length > 0
+      const allItems: MenuProps['items'] = [
+        ...(isEditable
+          ? [
+              {
+                label: t('common.edit'),
+                key: 'edit',
+                icon: <FilePenLine size={15} />,
+                onClick: onEdit
+              }
+            ]
+          : []),
+        {
+          label: t('chat.message.new.branch.label'),
+          key: 'new-branch',
+          icon: <Split size={15} />,
+          onClick: onNewBranch
+        },
+        {
+          label: t('chat.multiple.select.label'),
+          key: 'multi-select',
+          icon: <ListChecks size={15} />,
+          onClick: () => {
+            toggleMultiSelectMode(true)
+          }
+        },
+        {
+          label: t('chat.save.label'),
+          key: 'save',
+          icon: <Save size={15} />,
+          children: [
+            {
+              label: t('chat.save.file.title'),
+              key: 'file',
+              onClick: () => {
+                const fileName = dayjs(message.createdAt).format('YYYYMMDDHHmm') + '.md'
+                void window.api.file.save(fileName, getMainTextContent(message))
+              }
+            }
+          ]
+        },
+        {
+          label: t('chat.topics.export.title'),
+          key: 'export',
+          icon: <Upload size={15} />,
+          children: [
+            exportMenuOptions.plain_text && {
+              label: t('chat.topics.copy.plain_text'),
+              key: 'copy_message_plain_text',
+              onClick: () => copyMessageAsPlainText(message)
+            },
+            exportMenuOptions.markdown && {
+              label: t('chat.topics.export.md.label'),
+              key: 'markdown',
+              onClick: async () => {
+                const { exportMessageAsMarkdown } = await import('@renderer/utils/export')
+                await exportMessageAsMarkdown(message)
+              }
+            },
+            exportMenuOptions.markdown_reason && {
+              label: t('chat.topics.export.md.reason'),
+              key: 'markdown_reason',
+              onClick: async () => {
+                const { exportMessageAsMarkdown } = await import('@renderer/utils/export')
+                await exportMessageAsMarkdown(message, true)
+              }
+            },
+            exportMenuOptions.docx && {
+              label: t('chat.topics.export.word'),
+              key: 'word',
+              onClick: async () => {
+                const { messageToMarkdown } = await import('@renderer/utils/export')
+                const markdown = messageToMarkdown(message)
+                const title = await getMessageTitle(message)
+                void window.api.export.toWord(markdown, title)
+              }
+            },
+            exportMenuOptions.obsidian && {
+              label: t('chat.topics.export.obsidian'),
+              key: 'obsidian',
+              onClick: async () => {
+                const title = topicName?.replace(/\\/g, '_') || 'Untitled'
+                const { default: ObsidianExportPopup } = await import('@renderer/components/Popups/ObsidianExportPopup')
+                await ObsidianExportPopup.show({ title, message, processingMethod: '1' })
+              }
+            }
+          ].filter(Boolean)
+        }
+      ].filter(Boolean)
+
+      if (!dropdownRootAllowKeys || dropdownRootAllowKeys.length === 0) {
+        return allItems
+      }
+
+      const allowSet = new Set(dropdownRootAllowKeys)
+      return allItems.filter((item) => {
+        if (!item || typeof item !== 'object') {
+          return false
+        }
+        if ('type' in item && item.type === 'divider') {
+          return false
+        }
+        if ('key' in item && item.key) {
+          return allowSet.has(String(item.key))
+        }
+        return false
+      })
+    }, [
+      open,
+      dropdownRootAllowKeys,
+      exportMenuOptions.docx,
+      exportMenuOptions.markdown,
+      exportMenuOptions.markdown_reason,
+      exportMenuOptions.obsidian,
+      exportMenuOptions.plain_text,
+      message,
+      onEdit,
+      onNewBranch,
+      t,
+      toggleMultiSelectMode,
+      topicName
+    ])
+
+    const handleOpenMobileSheet = (e: React.MouseEvent) => {
+      e.stopPropagation()
+      const isEditable = findMainTextBlocks(message).length > 0
+      const allowSet = dropdownRootAllowKeys?.length ? new Set(dropdownRootAllowKeys) : null
+      const allow = (key: string) => !allowSet || allowSet.has(key)
+
+      const sheetItems: MobileActionSheetItem[] = [
+        ...(isEditable && allow('edit')
+          ? [
+              {
+                key: 'edit',
+                label: t('common.edit'),
+                icon: <FilePenLine size={18} />,
+                onClick: onEdit
+              }
+            ]
+          : []),
+        ...(allow('new-branch')
+          ? [
+              {
+                key: 'new-branch',
+                label: t('chat.message.new.branch.label'),
+                icon: <Split size={18} />,
+                onClick: onNewBranch
+              }
+            ]
+          : []),
+        ...(allow('multi-select')
+          ? [
+              {
+                key: 'multi-select',
+                label: t('chat.multiple.select.label'),
+                icon: <ListChecks size={18} />,
+                onClick: () => toggleMultiSelectMode(true)
+              }
+            ]
+          : []),
+        ...(allow('save')
+          ? [
+              {
+                key: 'save-file',
+                label: t('chat.save.file.title'),
+                icon: <Save size={18} />,
+                onClick: () => {
+                  const fileName = dayjs(message.createdAt).format('YYYYMMDDHHmm') + '.md'
+                  void window.api.file.save(fileName, getMainTextContent(message))
+                }
+              }
+            ]
+          : []),
+        ...(allow('export') && exportMenuOptions.plain_text
+          ? [
+              {
+                key: 'copy-plain-text',
+                label: t('chat.topics.copy.plain_text'),
+                icon: <CopyIcon size={18} />,
+                onClick: () => copyMessageAsPlainText(message)
+              }
+            ]
+          : []),
+        ...(allow('export') && exportMenuOptions.markdown
+          ? [
+              {
+                key: 'export-markdown',
+                label: t('chat.topics.export.md.label'),
+                icon: <Upload size={18} />,
+                onClick: async () => {
+                  const { exportMessageAsMarkdown } = await import('@renderer/utils/export')
+                  await exportMessageAsMarkdown(message)
+                }
+              }
+            ]
+          : []),
+        ...(allow('export') && exportMenuOptions.markdown_reason
+          ? [
+              {
+                key: 'export-markdown-reason',
+                label: t('chat.topics.export.md.reason'),
+                icon: <Upload size={18} />,
+                onClick: async () => {
+                  const { exportMessageAsMarkdown } = await import('@renderer/utils/export')
+                  await exportMessageAsMarkdown(message, true)
+                }
+              }
+            ]
+          : []),
+        ...(allow('export') && exportMenuOptions.docx
+          ? [
+              {
+                key: 'export-word',
+                label: t('chat.topics.export.word'),
+                icon: <Upload size={18} />,
+                onClick: async () => {
+                  const { messageToMarkdown } = await import('@renderer/utils/export')
+                  const markdown = messageToMarkdown(message)
+                  const title = await getMessageTitle(message)
+                  void window.api.export.toWord(markdown, title)
+                }
+              }
+            ]
+          : [])
+      ]
+
+      void MobileActionSheet.show({
+        title: t('common.more'),
+        items: sheetItems
+      })
+    }
+
+    if (runtimeCapabilities.android) {
+      return (
+        <ActionButton
+          aria-label={t('common.more')}
+          className="message-action-button"
+          onClick={handleOpenMobileSheet}
+          $softHoverBg={softHoverBg}>
+          <Menu size={16} />
+        </ActionButton>
+      )
+    }
+
+    return (
+      <Dropdown
+        open={open}
+        onOpenChange={setOpen}
+        menu={{ items, onClick: (e) => e.domEvent.stopPropagation() }}
+        trigger={['click']}
+        placement="topRight">
+        <ActionButton
+          aria-label={t('common.more')}
+          className="message-action-button"
+          onClick={(e) => e.stopPropagation()}
+          $softHoverBg={softHoverBg}>
+          <Menu size={15} />
+        </ActionButton>
+      </Dropdown>
+    )
+  }
+)
+MoreMenuDropdown.displayName = 'MoreMenuDropdown'
 
 const MessageMenubar: FC<Props> = (props) => {
   const { message, index, isGrouped, isLastMessage, isAssistantMessage, assistant, topic, model, onUpdateUseful } =
     props
   const { t } = useTranslation()
-  const { toggleMultiSelectMode } = useChatContext(props.topic)
+  const { toggleMultiSelectMode } = useMultiSelectActions()
   const [copied, setCopied] = useTemporaryValue(false, 2000)
-  // remove confirm for regenerate; tooltip stays simple
   const [showDeleteTooltip, setShowDeleteTooltip] = useState(false)
-  // const assistantModel = assistant?.model
   const { deleteMessage, resendMessage, regenerateAssistantMessage, appendAssistantResponse } =
     useMessageOperations(topic)
 
   const { isBubbleStyle } = useMessageStyle()
-  const { confirmDeleteMessage, confirmRegenerateMessage } = useSettings()
-
-  // const loading = useTopicLoading(topic)
+  const confirmDeleteMessage = useSetting('confirmDeleteMessage')
+  const confirmRegenerateMessage = useSetting('confirmRegenerateMessage')
 
   const isUserMessage = message.role === 'user'
-
-  const exportMenuOptions = useSelector((state: RootState) => state.settings.exportMenuOptions)
-  // const processedMessage = useMemo(() => {
-  //   if (message.role === 'assistant' && message.model && isReasoningModel(message.model)) {
-  //     return withMessageThought(message)
-  //   }
-  //   return message
-  // }, [message])
-
-  const mainTextContent = useMemo(() => {
-    // 只处理助手消息和来自推理模型的消息
-    // if (message.role === 'assistant' && message.model && isReasoningModel(message.model)) {
-    // return getMainTextContent(withMessageThought(message))
-    // }
-    return getMainTextContent(message)
-  }, [message])
 
   const onCopy = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation()
 
-      const currentMessageId = message.id // from props
+      const currentMessageId = message.id
       const latestMessageEntity = store.getState().messages.entities[currentMessageId]
-
-      let contentToCopy = ''
-      if (latestMessageEntity) {
-        contentToCopy = getMainTextContent(latestMessageEntity)
-      } else {
-        contentToCopy = getMainTextContent(message)
-      }
+      const contentToCopy = latestMessageEntity ? getMainTextContent(latestMessageEntity) : getMainTextContent(message)
 
       void navigator.clipboard.writeText(removeTrailingDoubleSpaces(contentToCopy.trimStart()))
 
       window.toast.success(t('message.copied'))
       setCopied(true)
     },
-    [message, setCopied, t] // message is needed for message.id and as a fallback. t is for translation.
+    [message, setCopied, t]
   )
 
   const onNewBranch = useCallback(async () => {
@@ -153,190 +415,43 @@ const MessageMenubar: FC<Props> = (props) => {
     startEditing(message.id)
   }, [message.id, startEditing])
 
-  const menubarScope: MessageMenubarScope = topic?.type ?? DEFAULT_MESSAGE_MENUBAR_SCOPE
-  const { buttonIds, dropdownRootAllowKeys } = getMessageMenubarConfig(menubarScope)
+  const { buttonIds, dropdownRootAllowKeys } = getMessageMenubarConfig()
 
-  const isEditable = useMemo(() => {
-    return findMainTextBlocks(message).length > 0 // 使用 MCP Server 后会有大于一段 MatinTextBlock
-  }, [message])
-
-  const dropdownItems = useMemo(() => {
-    const items: MenuProps['items'] = [
-      ...(isEditable
-        ? [
-            {
-              label: t('common.edit'),
-              key: 'edit',
-              icon: <FilePenLine size={15} />,
-              onClick: onEdit
-            }
-          ]
-        : []),
-      {
-        label: t('chat.message.new.branch.label'),
-        key: 'new-branch',
-        icon: <Split size={15} />,
-        onClick: onNewBranch
-      },
-      {
-        label: t('chat.multiple.select.label'),
-        key: 'multi-select',
-        icon: <ListChecks size={15} />,
-        onClick: () => {
-          toggleMultiSelectMode(true)
-        }
-      },
-      {
-        label: t('chat.save.label'),
-        key: 'save',
-        icon: <Save size={15} />,
-        children: [
-          {
-            label: t('chat.save.file.title'),
-            key: 'file',
-            onClick: () => {
-              const fileName = dayjs(message.createdAt).format('YYYYMMDDHHmm') + '.md'
-              void window.api.file.save(fileName, mainTextContent)
-            }
-          }
-        ]
-      },
-      {
-        label: t('chat.topics.export.title'),
-        key: 'export',
-        icon: <Upload size={15} />,
-        children: [
-          exportMenuOptions.plain_text && {
-            label: t('chat.topics.copy.plain_text'),
-            key: 'copy_message_plain_text',
-            onClick: () => copyMessageAsPlainText(message)
-          },
-          exportMenuOptions.markdown && {
-            label: t('chat.topics.export.md.label'),
-            key: 'markdown',
-            onClick: async () => {
-              const { exportMessageAsMarkdown } = await import('@renderer/utils/export')
-              await exportMessageAsMarkdown(message)
-            }
-          },
-          exportMenuOptions.markdown_reason && {
-            label: t('chat.topics.export.md.reason'),
-            key: 'markdown_reason',
-            onClick: async () => {
-              const { exportMessageAsMarkdown } = await import('@renderer/utils/export')
-              await exportMessageAsMarkdown(message, true)
-            }
-          },
-          exportMenuOptions.docx && {
-            label: t('chat.topics.export.word'),
-            key: 'word',
-            onClick: async () => {
-              const { messageToMarkdown } = await import('@renderer/utils/export')
-              const markdown = messageToMarkdown(message)
-              const title = await getMessageTitle(message)
-              void window.api.export.toWord(markdown, title)
-            }
-          },
-          exportMenuOptions.obsidian && {
-            label: t('chat.topics.export.obsidian'),
-            key: 'obsidian',
-            onClick: async () => {
-              const title = topic.name?.replace(/\\/g, '_') || 'Untitled'
-              const { default: ObsidianExportPopup } = await import('@renderer/components/Popups/ObsidianExportPopup')
-              await ObsidianExportPopup.show({ title, message, processingMethod: '1' })
-            }
-          }
-        ].filter(Boolean)
-      }
-    ].filter(Boolean)
-
-    if (!dropdownRootAllowKeys || dropdownRootAllowKeys.length === 0) {
-      return items
-    }
-
-    const allowSet = new Set(dropdownRootAllowKeys)
-    return items.filter((item) => {
-      if (!item || typeof item !== 'object') {
-        return false
-      }
-      if ('type' in item && item.type === 'divider') {
-        return false
-      }
-      if ('key' in item && item.key) {
-        return allowSet.has(String(item.key))
-      }
-      return false
-    })
-  }, [
-    dropdownRootAllowKeys,
-    exportMenuOptions.docx,
-    exportMenuOptions.markdown,
-    exportMenuOptions.markdown_reason,
-    exportMenuOptions.obsidian,
-    exportMenuOptions.plain_text,
-    isEditable,
-    mainTextContent,
-    message,
-    onEdit,
-    onNewBranch,
-    t,
-    toggleMultiSelectMode,
-    topic.name
-  ])
-
-  const onRegenerate = async (e: React.MouseEvent | undefined) => {
-    e?.stopPropagation?.()
-    // No need to reset or edit the message anymore
-    // const selectedModel = isGrouped ? model : assistantModel
-    // const _message = resetAssistantMessage(message, selectedModel)
-    // editMessage(message.id, { ..._message }) // REMOVED
-
-    // Call the function from the hook
-    void regenerateAssistantMessage(message, assistant)
-  }
-
-  // 按条件筛选能够提及的模型，该函数仅在isAssistantMessage时会用到
-  const mentionModelFilter = useMemo(() => {
-    const defaultFilter = (model: Model) => !isEmbeddingModel(model) && !isRerankModel(model)
-
-    if (!isAssistantMessage) {
-      return defaultFilter
-    }
-    const state = store.getState()
-    const topicMessages: Message[] = selectMessagesForTopic(state, topic.id)
-    // 理论上助手消息只会关联一条用户消息
-    const relatedUserMessage = topicMessages.find((msg) => {
-      return msg.role === 'user' && message.askId === msg.id
-    })
-    // 无关联用户消息时，默认返回所有模型
-    if (!relatedUserMessage) {
-      return defaultFilter
-    }
-
-    const relatedUserMessageBlocks = relatedUserMessage.blocks.map((msgBlockId) =>
-      messageBlocksSelectors.selectById(store.getState(), msgBlockId)
-    )
-
-    if (!relatedUserMessageBlocks) {
-      return defaultFilter
-    }
-
-    if (relatedUserMessageBlocks.some((block) => block && block.type === MessageBlockType.IMAGE)) {
-      return (m: Model) => isVisionModel(m) && defaultFilter(m)
-    } else {
-      return defaultFilter
-    }
-  }, [isAssistantMessage, message.askId, topic.id])
+  const onRegenerate = useCallback(
+    async (e?: React.MouseEvent) => {
+      e?.stopPropagation?.()
+      void regenerateAssistantMessage(message, assistant)
+    },
+    [assistant, message, regenerateAssistantMessage]
+  )
 
   const onMentionModel = useCallback(
     async (e: React.MouseEvent) => {
       e.stopPropagation()
+      const defaultFilter = (m: Model) => !isEmbeddingModel(m) && !isRerankModel(m)
+      let modelFilter = defaultFilter
+
+      if (isAssistantMessage) {
+        const state = store.getState()
+        const topicMessages: Message[] = selectMessagesForTopic(state, topic.id)
+        const relatedUserMessage = topicMessages.find((msg) => msg.role === 'user' && message.askId === msg.id)
+        if (relatedUserMessage) {
+          const hasImageBlock = relatedUserMessage.blocks.some((msgBlockId) => {
+            const block = messageBlocksSelectors.selectById(state, msgBlockId)
+            return block?.type === MessageBlockType.IMAGE
+          })
+          if (hasImageBlock) {
+            modelFilter = (m: Model) => isVisionModel(m) && defaultFilter(m)
+          }
+        }
+      }
+
       const { SelectChatModelPopup } = await import('@renderer/components/Popups/SelectModelPopup')
-      const selectedModel = await SelectChatModelPopup.show({ model, filter: mentionModelFilter })
+      const selectedModel = await SelectChatModelPopup.show({ model, filter: modelFilter })
       if (!selectedModel) return
       void appendAssistantResponse(message, selectedModel, { ...assistant, model: selectedModel })
     },
-    [appendAssistantResponse, assistant, mentionModelFilter, message, model]
+    [appendAssistantResponse, assistant, isAssistantMessage, message, model, topic.id]
   )
 
   const onUseful = useCallback(
@@ -357,7 +472,7 @@ const MessageMenubar: FC<Props> = (props) => {
     confirmRegenerateMessage,
     copied,
     deleteMessage,
-    dropdownItems,
+    dropdownRootAllowKeys,
     handleResendUserMessage,
     isAssistantMessage,
     isBubbleStyle,
@@ -368,12 +483,15 @@ const MessageMenubar: FC<Props> = (props) => {
     onCopy,
     onEdit,
     onMentionModel,
+    onNewBranch,
     onRegenerate,
     onUseful,
     setShowDeleteTooltip,
     showDeleteTooltip,
     softHoverBg,
-    t
+    t,
+    toggleMultiSelectMode,
+    topicName: topic.name
   }
 
   return (
@@ -422,6 +540,11 @@ const ActionButton = styled.button.attrs({ type: 'button' })<{ $softHoverBg?: bo
   align-items: center;
   width: 26px;
   height: 26px;
+  html[data-runtime='android'] & {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+  }
   transition: all 0.2s ease;
   &:hover {
     background-color: ${(props) =>
@@ -461,6 +584,7 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
           onOpenChange={(open) => open && setShowDeleteTooltip(false)}>
           <Tooltip title={t('common.regenerate')} mouseEnterDelay={0.8}>
             <ActionButton
+              aria-label={t('common.regenerate')}
               className="message-action-button"
               onClick={(e) => e.stopPropagation()}
               $softHoverBg={isBubbleStyle}>
@@ -474,6 +598,7 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
     return (
       <Tooltip title={t('common.regenerate')} mouseEnterDelay={0.8}>
         <ActionButton
+          aria-label={t('common.regenerate')}
           className="message-action-button"
           onClick={() => handleResendUserMessage()}
           $softHoverBg={isBubbleStyle}>
@@ -489,7 +614,11 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
 
     return (
       <Tooltip title={t('common.edit')} mouseEnterDelay={0.8}>
-        <ActionButton className="message-action-button" onClick={onEdit} $softHoverBg={softHoverBg}>
+        <ActionButton
+          aria-label={t('common.edit')}
+          className="message-action-button"
+          onClick={onEdit}
+          $softHoverBg={softHoverBg}>
           <EditIcon size={15} />
         </ActionButton>
       </Tooltip>
@@ -497,7 +626,11 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
   },
   copy: ({ onCopy, softHoverBg, copied, t }) => (
     <Tooltip title={t('common.copy')} mouseEnterDelay={0.8}>
-      <ActionButton className="message-action-button" onClick={onCopy} $softHoverBg={softHoverBg}>
+      <ActionButton
+        aria-label={t('common.copy')}
+        className="message-action-button"
+        onClick={onCopy}
+        $softHoverBg={softHoverBg}>
         {!copied && <CopyIcon size={15} />}
         {copied && <Check size={15} color="var(--color-primary)" />}
       </ActionButton>
@@ -524,6 +657,7 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
           onOpenChange={(open) => open && setShowDeleteTooltip(false)}>
           <Tooltip title={t('common.regenerate')} mouseEnterDelay={0.8}>
             <ActionButton
+              aria-label={t('common.regenerate')}
               className="message-action-button"
               onClick={(e) => e.stopPropagation()}
               $softHoverBg={softHoverBg}>
@@ -536,7 +670,11 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
 
     return (
       <Tooltip title={t('common.regenerate')} mouseEnterDelay={0.8}>
-        <ActionButton className="message-action-button" onClick={onRegenerate} $softHoverBg={softHoverBg}>
+        <ActionButton
+          aria-label={t('common.regenerate')}
+          className="message-action-button"
+          onClick={onRegenerate}
+          $softHoverBg={softHoverBg}>
           <RefreshIcon size={15} />
         </ActionButton>
       </Tooltip>
@@ -549,7 +687,11 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
 
     return (
       <Tooltip title={t('message.mention.title')} mouseEnterDelay={0.8}>
-        <ActionButton className="message-action-button" onClick={onMentionModel} $softHoverBg={softHoverBg}>
+        <ActionButton
+          aria-label={t('message.mention.title')}
+          className="message-action-button"
+          onClick={onMentionModel}
+          $softHoverBg={softHoverBg}>
           <AtSign size={15} />
         </ActionButton>
       </Tooltip>
@@ -562,12 +704,12 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
 
     return (
       <Tooltip title={t('chat.message.useful.label')} mouseEnterDelay={0.8}>
-        <ActionButton className="message-action-button" onClick={onUseful} $softHoverBg={softHoverBg}>
-          {message.useful ? (
-            <ThumbsUp size={17.5} fill="var(--color-primary)" strokeWidth={0} />
-          ) : (
-            <ThumbsUp size={15} />
-          )}
+        <ActionButton
+          aria-label={t('chat.message.useful.label')}
+          className="message-action-button"
+          onClick={onUseful}
+          $softHoverBg={softHoverBg}>
+          {message.useful ? <ThumbsUp size={15} fill="var(--color-primary)" strokeWidth={0} /> : <ThumbsUp size={15} />}
         </ActionButton>
       </Tooltip>
     )
@@ -628,20 +770,32 @@ const buttonRenderers: Record<MessageMenubarButtonId, MessageMenubarButtonRender
       </Tooltip>
     )
   },
-  'more-menu': ({ isUserMessage, dropdownItems, softHoverBg }) => {
+  'more-menu': ({
+    isUserMessage,
+    dropdownRootAllowKeys,
+    message,
+    onEdit,
+    onNewBranch,
+    softHoverBg,
+    t,
+    toggleMultiSelectMode,
+    topicName
+  }) => {
     if (isUserMessage) {
       return null
     }
 
     return (
-      <Dropdown
-        menu={{ items: dropdownItems, onClick: (e) => e.domEvent.stopPropagation() }}
-        trigger={['click']}
-        placement="topRight">
-        <ActionButton className="message-action-button" onClick={(e) => e.stopPropagation()} $softHoverBg={softHoverBg}>
-          <Menu size={19} />
-        </ActionButton>
-      </Dropdown>
+      <MoreMenuDropdown
+        dropdownRootAllowKeys={dropdownRootAllowKeys}
+        message={message}
+        onEdit={onEdit}
+        onNewBranch={onNewBranch}
+        softHoverBg={softHoverBg}
+        t={t}
+        toggleMultiSelectMode={toggleMultiSelectMode}
+        topicName={topicName}
+      />
     )
   }
 }

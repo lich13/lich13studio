@@ -16,7 +16,7 @@ import {
 import CodeViewer from '@renderer/components/CodeViewer'
 import type { BasicPreviewHandles } from '@renderer/components/Preview'
 import { MAX_COLLAPSED_CODE_HEIGHT } from '@renderer/config/constant'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { extractHtmlTitle, getFileNameFromHtmlTitle } from '@renderer/utils/formats'
 import dayjs from 'dayjs'
 import { FileCode } from 'lucide-react'
@@ -54,7 +54,12 @@ interface Props {
  */
 export const CodeBlockView: React.FC<Props> = memo(({ children, language, isStreaming = false, onSave }) => {
   const { t } = useTranslation()
-  const { codeEditor, codeImageTools, codeCollapsible, codeWrappable } = useSettings()
+  const codeEditor = useSetting('codeEditor')
+  const codeImageTools = useSetting('codeImageTools')
+  const codeCollapsible = useSetting('codeCollapsible')
+  const codeWrappable = useSetting('codeWrappable')
+  const childrenRef = useRef(children)
+  childrenRef.current = children
 
   const [viewState, setViewState] = useState({
     mode: 'special' as ViewMode,
@@ -121,23 +126,23 @@ export const CodeBlockView: React.FC<Props> = memo(({ children, language, isStre
   const handleCopySource = useCallback(async () => {
     try {
       // Prioritize getting content from editor, fallback to children
-      const content = sourceViewRef.current?.getContent?.() ?? children
+      const content = sourceViewRef.current?.getContent?.() ?? childrenRef.current
       await navigator.clipboard.writeText(content.trimEnd())
       window.toast.success(t('code_block.copy.success'))
     } catch (error) {
       logger.error('Failed to copy to clipboard:', { error })
       window.toast.error(t('code_block.copy.failed'))
     }
-  }, [children, t])
-  // Note: sourceViewRef not in deps because it's a stable ref,
-  // and getContent reads content in real-time from editorViewRef.current.state.doc
+  }, [t])
+  // Note: sourceViewRef and childrenRef are stable refs so streaming chunks do not churn toolbar state
 
   const handleDownloadSource = useCallback(() => {
+    const sourceText = childrenRef.current
     let fileName = ''
 
     // 尝试提取 HTML 标题
     if (language === 'html') {
-      fileName = getFileNameFromHtmlTitle(extractHtmlTitle(children)) || ''
+      fileName = getFileNameFromHtmlTitle(extractHtmlTitle(sourceText)) || ''
     }
 
     // 默认使用日期格式命名
@@ -146,8 +151,8 @@ export const CodeBlockView: React.FC<Props> = memo(({ children, language, isStre
     }
 
     const ext = getExtensionByLanguage(language)
-    void window.api.file.save(`${fileName}${ext}`, children)
-  }, [children, language])
+    void window.api.file.save(`${fileName}${ext}`, sourceText)
+  }, [language])
 
   const showPreviewTools = useMemo(() => {
     return viewMode !== 'source' && hasSpecialView
@@ -221,7 +226,7 @@ export const CodeBlockView: React.FC<Props> = memo(({ children, language, isStre
           value={children}
           language={language}
           onSave={onSave}
-          onHeightChange={handleHeightChange}
+          onHeightChange={codeCollapsible ? handleHeightChange : undefined}
           maxHeight={`${MAX_COLLAPSED_CODE_HEIGHT}px`}
           options={{ stream: true }}
           expanded={shouldExpand}
@@ -233,7 +238,7 @@ export const CodeBlockView: React.FC<Props> = memo(({ children, language, isStre
           value={children}
           language={language}
           isStreaming={isStreaming}
-          onHeightChange={handleHeightChange}
+          onHeightChange={codeCollapsible ? handleHeightChange : undefined}
           expanded={shouldExpand}
           wrapped={shouldWrap}
           maxHeight={`${MAX_COLLAPSED_CODE_HEIGHT}px`}

@@ -140,6 +140,7 @@ export const InputbarCore: FC<InputbarCoreProps> = ({
   const { searching } = useRuntime()
   const startDragY = useRef<number>(0)
   const startHeight = useRef<number>(0)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const { setTimeoutTimer } = useTimer()
 
   // 全局 QuickPanel Hook (用于控制面板显示状态)
@@ -452,26 +453,60 @@ export const InputbarCore: FC<InputbarCoreProps> = ({
     PasteService.setLastFocusedComponent('inputbar')
   }, [dispatch, quickPanel])
 
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      dragCleanupRef.current = null
+    }
+  }, [])
+
   const handleDragStart = useCallback(
     (event: React.MouseEvent) => {
       if (!config.enableDragDrop) {
         return
       }
 
+      dragCleanupRef.current?.()
       startDragY.current = event.clientY
       startHeight.current = textareaRef.current?.resizableTextArea?.textArea?.offsetHeight || 0
 
+      let rafId: number | null = null
+      let pendingHeight: number | null = null
+
+      const flushHeight = () => {
+        rafId = null
+        if (pendingHeight !== null) {
+          onHeightChange(pendingHeight)
+          pendingHeight = null
+        }
+      }
+
       const handleMouseMove = (e: MouseEvent) => {
         const deltaY = startDragY.current - e.clientY
-        const newHeight = Math.max(40, Math.min(500, startHeight.current + deltaY))
-        onHeightChange(newHeight)
+        pendingHeight = Math.max(40, Math.min(500, startHeight.current + deltaY))
+        if (rafId === null) {
+          rafId = requestAnimationFrame(flushHeight)
+        }
+      }
+
+      const cleanup = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        document.removeEventListener('mousemove', handleMouseMove)
+        document.removeEventListener('mouseup', handleMouseUp)
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null
+        }
       }
 
       const handleMouseUp = () => {
-        document.removeEventListener('mousemove', handleMouseMove)
-        document.removeEventListener('mouseup', handleMouseUp)
+        flushHeight()
+        cleanup()
       }
 
+      dragCleanupRef.current = cleanup
       document.addEventListener('mousemove', handleMouseMove)
       document.addEventListener('mouseup', handleMouseUp)
     },
@@ -501,6 +536,7 @@ export const InputbarCore: FC<InputbarCoreProps> = ({
   }, [resizeTextArea])
 
   useEffect(() => {
+    if (runtimeCapabilities.android) return
     const onFocus = () => {
       if (document.activeElement?.closest('.ant-modal')) {
         return

@@ -12,6 +12,7 @@ import NavigationHandler from './handler/NavigationHandler'
 import { useOnboardingState } from './hooks/useOnboardingState'
 
 const HomePage = lazy(() => import('./pages/home/HomePage'))
+const HistoryPage = lazy(() => import('./pages/history/HistoryPage'))
 const OnboardingPage = lazy(() => import('./pages/onboarding').then((mod) => ({ default: mod.OnboardingPage })))
 const ProviderImportHandler = lazy(() => import('./components/ProviderImportHandler'))
 const SettingsPage = lazy(() => import('./pages/settings/SettingsPage'))
@@ -25,6 +26,7 @@ const Router: FC = () => {
         <Suspense fallback={null}>
           <Routes>
             <Route path="/" element={<HomePage />} />
+            <Route path="/history" element={<HistoryPage />} />
             <Route path="/settings/*" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

@@ -17,9 +17,12 @@ describe('removed execution surfaces', () => {
     expect(read('src/renderer/src/pages/home/Messages/Tools/HistoricalToolRecord.tsx')).not.toMatch(
       /window\.api|useToolApproval|onClick|abortTool/
     )
-    expect(read('src/renderer/src/pages/home/Messages/Tools/MessageTools.tsx')).toContain(
-      "tool.name.startsWith('mcp__')"
-    )
+    const messageTools = read('src/renderer/src/pages/home/Messages/Tools/MessageTools.tsx')
+    expect(messageTools).toContain('<HistoricalToolRecord')
+    expect(messageTools).not.toMatch(/MessageAgentTools|useToolApproval|ToolApprovalActions|window\.api/)
+    expect(
+      fs.existsSync(path.join(process.cwd(), 'src/renderer/src/pages/home/Messages/Tools/MessageAgentTools'))
+    ).toBe(false)
     expect(fs.existsSync(path.join(process.cwd(), 'packages/shared/agents'))).toBe(false)
   })
 })

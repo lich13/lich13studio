@@ -1,4 +1,4 @@
-import type { ExternalToolResult, HistoricalToolResponse, KnowledgeReference, NormalToolResponse } from '.'
+import type { ExternalToolResult, HistoricalToolResponse, NormalToolResponse } from '.'
 import type { Response, ResponseError } from './newMessage'
 
 /**
@@ -16,25 +16,16 @@ export interface ProviderMetadata {
 // Define Enum for Chunk Types
 // 目前用到的，并没有列出完整的生命周期
 export enum ChunkType {
-  BLOCK_CREATED = 'block_created',
-  BLOCK_IN_PROGRESS = 'block_in_progress',
   EXTERNEL_TOOL_IN_PROGRESS = 'externel_tool_in_progress',
-  KNOWLEDGE_SEARCH_IN_PROGRESS = 'knowledge_search_in_progress',
-  KNOWLEDGE_SEARCH_COMPLETE = 'knowledge_search_complete',
-  TOOL_CREATED = 'tool_created',
   TOOL_PENDING = 'tool_pending',
   TOOL_IN_PROGRESS = 'tool_in_progress',
   TOOL_COMPLETE = 'tool_complete',
-  TOOL_STREAMING = 'tool_streaming', // NEW: Streaming tool arguments
+  TOOL_STREAMING = 'tool_streaming', // Streaming tool arguments
   EXTERNEL_TOOL_COMPLETE = 'externel_tool_complete',
   LLM_RESPONSE_CREATED = 'llm_response_created',
-  LLM_RESPONSE_IN_PROGRESS = 'llm_response_in_progress',
   TEXT_START = 'text.start',
   TEXT_DELTA = 'text.delta',
   TEXT_COMPLETE = 'text.complete',
-  AUDIO_START = 'audio.start',
-  AUDIO_DELTA = 'audio.delta',
-  AUDIO_COMPLETE = 'audio.complete',
   IMAGE_CREATED = 'image.created',
   IMAGE_DELTA = 'image.delta',
   IMAGE_COMPLETE = 'image.complete',
@@ -43,12 +34,7 @@ export enum ChunkType {
   THINKING_COMPLETE = 'thinking.complete',
   LLM_RESPONSE_COMPLETE = 'llm_response_complete',
   BLOCK_COMPLETE = 'block_complete',
-  ERROR = 'error',
-  SEARCH_IN_PROGRESS_UNION = 'search_in_progress_union',
-  SEARCH_COMPLETE_UNION = 'search_complete_union',
-  VIDEO_SEARCHED = 'video.searched',
-  IMAGE_SEARCHED = 'image.searched',
-  RAW = 'raw'
+  ERROR = 'error'
 }
 
 export interface LLMResponseCreatedChunk {
@@ -61,14 +47,6 @@ export interface LLMResponseCreatedChunk {
    * The type of the chunk
    */
   type: ChunkType.LLM_RESPONSE_CREATED
-}
-
-export interface LLMResponseInProgressChunk {
-  /**
-   * The type of the chunk
-   */
-  response?: Response
-  type: ChunkType.LLM_RESPONSE_IN_PROGRESS
 }
 
 export interface TextStartChunk {
@@ -135,32 +113,6 @@ export interface TextCompleteChunk {
    * Provider metadata for passing provider-specific data (e.g., thoughtSignature for Gemini)
    */
   providerMetadata?: ProviderMetadata
-}
-
-export interface AudioStartChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.AUDIO_START
-}
-
-export interface AudioDeltaChunk {
-  /**
-   * A chunk of Base64 encoded audio data
-   */
-  audio: string
-
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.AUDIO_DELTA
-}
-
-export interface AudioCompleteChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.AUDIO_COMPLETE
 }
 
 export interface ImageCreatedChunk {
@@ -233,25 +185,6 @@ export interface ThinkingCompleteChunk {
    * The type of the chunk
    */
   type: ChunkType.THINKING_COMPLETE
-}
-
-export interface KnowledgeSearchInProgressChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.KNOWLEDGE_SEARCH_IN_PROGRESS
-}
-
-export interface KnowledgeSearchCompleteChunk {
-  /**
-   * The knowledge search response of the chunk
-   */
-  knowledge: KnowledgeReference[]
-
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.KNOWLEDGE_SEARCH_COMPLETE
 }
 
 export interface ExternalToolInProgressChunk {
@@ -332,25 +265,6 @@ export interface ErrorChunk {
   type: ChunkType.ERROR
 }
 
-export interface BlockCreatedChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.BLOCK_CREATED
-}
-
-export interface BlockInProgressChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.BLOCK_IN_PROGRESS
-
-  /**
-   * The response
-   */
-  response?: Response
-}
-
 export interface BlockCompleteChunk {
   /**
    * The full response
@@ -368,80 +282,23 @@ export interface BlockCompleteChunk {
   error?: ResponseError
 }
 
-export interface SearchInProgressUnionChunk {
-  type: ChunkType.SEARCH_IN_PROGRESS_UNION
-}
-
-export interface SearchCompleteUnionChunk {
-  type: ChunkType.SEARCH_COMPLETE_UNION
-}
-
-export interface VideoSearchedChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.VIDEO_SEARCHED
-
-  /**
-   * The video content of the chunk
-   */
-  video?: { type: 'url' | 'path'; content: string }
-
-  metadata?: Record<string, any>
-}
-
-export interface ImageSearchedChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.IMAGE_SEARCHED
-
-  content: string
-
-  metadata: Record<string, any>
-}
-
-export interface RawChunk {
-  /**
-   * The type of the chunk
-   */
-  type: ChunkType.RAW
-
-  content: unknown
-
-  metadata?: Record<string, any>
-}
-
 export type Chunk =
-  | BlockCreatedChunk // 消息块创建，无意义
-  | BlockInProgressChunk // 消息块进行中，无意义
-  | ExternalToolInProgressChunk // 外部工具调用中
-  | KnowledgeSearchInProgressChunk // 知识库搜索进行中
-  | KnowledgeSearchCompleteChunk // 知识库搜索完成
-  | ToolPendingChunk // MCP工具调用等待中
-  | ToolInProgressChunk // MCP工具调用中
-  | ToolCompleteChunk // MCP工具调用完成
-  | ToolStreamingChunk // MCP工具参数流式传输中
-  | ExternalToolCompleteChunk // 外部工具调用完成，保留知识库结果
-  | LLMResponseCreatedChunk // 大模型响应创建，返回即将创建的块类型
-  | LLMResponseInProgressChunk // 大模型响应进行中
-  | TextStartChunk // 文本内容生成开始
-  | TextDeltaChunk // 文本内容生成中
-  | TextCompleteChunk // 文本内容生成完成
-  | AudioStartChunk // 音频内容生成开始
-  | AudioDeltaChunk // 音频内容生成中
-  | AudioCompleteChunk // 音频内容生成完成
-  | ImageCreatedChunk // 图片内容创建
-  | ImageDeltaChunk // 图片内容生成中
-  | ImageCompleteChunk // 图片内容生成完成
-  | ThinkingStartChunk // 思考内容生成开始
-  | ThinkingDeltaChunk // 思考内容生成中
-  | ThinkingCompleteChunk // 思考内容生成完成
-  | LLMResponseCompleteChunk // 大模型响应完成，未来用于作为流式处理的完成标记
-  | BlockCompleteChunk // 所有块创建完成，通常用于非流式处理；目前没有做区分
-  | ErrorChunk // 错误
-  | SearchInProgressUnionChunk // 搜索(知识库/互联网)进行中
-  | SearchCompleteUnionChunk // 搜索(知识库/互联网)完成
-  | VideoSearchedChunk // 知识库检索视频
-  | ImageSearchedChunk // 知识库检索图片
-  | RawChunk
+  | ExternalToolInProgressChunk
+  | ToolPendingChunk
+  | ToolInProgressChunk
+  | ToolCompleteChunk
+  | ToolStreamingChunk
+  | ExternalToolCompleteChunk
+  | LLMResponseCreatedChunk
+  | TextStartChunk
+  | TextDeltaChunk
+  | TextCompleteChunk
+  | ImageCreatedChunk
+  | ImageDeltaChunk
+  | ImageCompleteChunk
+  | ThinkingStartChunk
+  | ThinkingDeltaChunk
+  | ThinkingCompleteChunk
+  | LLMResponseCompleteChunk
+  | BlockCompleteChunk
+  | ErrorChunk

@@ -3,12 +3,10 @@ import type { Assistant } from '@renderer/types'
 import type { BlockManager } from '../BlockManager'
 import { createBaseCallbacks } from './baseCallbacks'
 import { createCitationCallbacks } from './citationCallbacks'
-import { createCompactCallbacks } from './compactCallbacks'
 import { createImageCallbacks } from './imageCallbacks'
 import { createTextCallbacks } from './textCallbacks'
 import { createThinkingCallbacks } from './thinkingCallbacks'
 import { createToolCallbacks } from './toolCallbacks'
-import { createVideoCallbacks } from './videoCallbacks'
 
 interface CallbacksDependencies {
   blockManager: BlockManager
@@ -18,10 +16,11 @@ interface CallbacksDependencies {
   assistantMsgId: string
   saveUpdatesToDB: any
   assistant: Assistant
+  isStreamActive?: () => boolean
 }
 
 export const createCallbacks = (deps: CallbacksDependencies) => {
-  const { blockManager, dispatch, getState, topicId, assistantMsgId, saveUpdatesToDB, assistant } = deps
+  const { blockManager, dispatch, getState, topicId, assistantMsgId, saveUpdatesToDB, assistant, isStreamActive } = deps
 
   // 首先创建 thinkingCallbacks ，以便传递 getCurrentThinkingInfo 给 baseCallbacks
   const thinkingCallbacks = createThinkingCallbacks({
@@ -38,7 +37,8 @@ export const createCallbacks = (deps: CallbacksDependencies) => {
     assistantMsgId,
     saveUpdatesToDB,
     assistant,
-    getCurrentThinkingInfo: thinkingCallbacks.getCurrentThinkingInfo
+    getCurrentThinkingInfo: thinkingCallbacks.getCurrentThinkingInfo,
+    isStreamActive
   })
 
   const toolCallbacks = createToolCallbacks({
@@ -57,25 +57,12 @@ export const createCallbacks = (deps: CallbacksDependencies) => {
     assistantMsgId
   })
 
-  const videoCallbacks = createVideoCallbacks({ blockManager, assistantMsgId })
-
-  const compactCallbacks = createCompactCallbacks({
-    blockManager,
-    assistantMsgId,
-    dispatch,
-    getState,
-    topicId,
-    saveUpdatesToDB
-  })
-
-  // 创建textCallbacks时传入citationCallbacks的getCitationBlockId方法和compactCallbacks的handleTextComplete方法
   const textCallbacks = createTextCallbacks({
     blockManager,
     getState,
     assistantMsgId,
     getCitationBlockId: citationCallbacks.getCitationBlockId,
-    getCitationBlockIdFromTool: toolCallbacks.getCitationBlockId,
-    handleCompactTextComplete: compactCallbacks.handleTextComplete
+    getCitationBlockIdFromTool: toolCallbacks.getCitationBlockId
   })
 
   // 组合所有回调
@@ -86,12 +73,6 @@ export const createCallbacks = (deps: CallbacksDependencies) => {
     ...toolCallbacks,
     ...imageCallbacks,
     ...citationCallbacks,
-    ...videoCallbacks,
-    ...compactCallbacks,
-    // 清理资源的方法
-    cleanup: () => {
-      // 清理由 messageThunk 中的节流函数管理，这里不需要特别处理
-      // 如果需要，可以调用 blockManager 的相关清理方法
-    }
+    cleanup: () => {}
   }
 }

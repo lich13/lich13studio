@@ -28,8 +28,10 @@
   -webkit-app-region: no-drag;
 }
 
-.ant-btn:not(:disabled):focus-visible {
-  outline: none;
+.ant-btn:not(:disabled):focus-visible,
+.ant-tabs-tab-btn:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 /* Align lucide icon in Button */
@@ -43,8 +45,8 @@
   outline: none;
 }
 
-.ant-tabs-tab-btn {
-  outline: none !important;
+.ant-tabs-tab-btn:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .ant-segmented-group {

@@ -146,6 +146,8 @@ pub async fn mobile_command(
         "background",
         "saveFile",
         "openUrl",
+        "openHtmlArtifact",
+        "setSystemBars",
     ];
     if !allowed.contains(&command.as_str()) {
         return Err("Unsupported mobile operation".into());
@@ -157,7 +159,21 @@ pub async fn mobile_command(
                 .state::<MobilePlugin>()
                 .0
                 .run_mobile_plugin(&command, args.unwrap_or_else(|| serde_json::json!({})))
-                .map_err(|_| format!("Mobile operation failed: {command}"))?;
+                .map_err(|err| {
+                    if command == "openHtmlArtifact" {
+                        let raw = err.to_string();
+                        for safe_msg in [
+                            "未找到可打开 HTML 的外部应用",
+                            "HTML 内容过大",
+                            "无法打开 HTML 文件",
+                        ] {
+                            if raw.contains(safe_msg) {
+                                return safe_msg.to_owned();
+                            }
+                        }
+                    }
+                    format!("Mobile operation failed: {command}")
+                })?;
             if command == "beginTask" {
                 Ok(serde_json::json!({"epoch": TASK_EPOCH.load(Ordering::SeqCst)}))
             } else {
@@ -179,7 +195,7 @@ mod commands {
     use super::*;
     use crate::CaptureWindowInfo;
     #[tauri::command]
-    pub fn set_launch_on_boot(_enabled: bool) -> Result<bool, String> {
+    pub async fn set_launch_on_boot(_enabled: bool) -> Result<bool, String> {
         Err("Desktop only".into())
     }
     pub(crate) async fn save_staged_file(
@@ -239,6 +255,17 @@ mod commands {
         None
     }
     #[tauri::command]
+    pub async fn pick_backup_file() -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    #[tauri::command]
+    pub async fn restore_backup_from_path(
+        _path: String,
+        _password: Option<String>,
+    ) -> Result<crate::ExtractedBackupArchive, String> {
+        Err("Desktop only".into())
+    }
+    #[tauri::command]
     pub async fn open_path(app: AppHandle, path: String) -> Result<bool, String> {
         // Android cannot hand app-private paths to other apps; only allowed URLs open.
         let url = crate::normalize_external_url(&path)?;
@@ -254,6 +281,23 @@ mod commands {
             .map(|_| true)
     }
     #[tauri::command]
+    pub async fn open_html_artifact(
+        app: AppHandle,
+        html: String,
+        file_name: Option<String>,
+    ) -> Result<bool, String> {
+        mobile_command(
+            app,
+            "openHtmlArtifact".into(),
+            Some(serde_json::json!({
+                "html": html,
+                "fileName": file_name.unwrap_or_default()
+            })),
+        )
+        .await
+        .map(|_| true)
+    }
+    #[tauri::command]
     pub async fn list_capture_windows() -> Vec<CaptureWindowInfo> {
         Vec::new()
     }
@@ -262,15 +306,9 @@ mod commands {
         Err("Desktop only".into())
     }
     #[tauri::command]
-    pub fn show_mini_window() -> Result<(), String> {
-        Err("Desktop only".into())
-    }
-    #[tauri::command]
     pub fn hide_mini_window() {}
     #[tauri::command]
     pub fn close_mini_window() {}
-    #[tauri::command]
-    pub fn toggle_mini_window() {}
     #[tauri::command]
     pub fn set_mini_window_pin(_is_pinned: bool) {}
 }

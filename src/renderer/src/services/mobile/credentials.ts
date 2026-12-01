@@ -197,6 +197,14 @@ let tail = Promise.resolve()
 let lastPersistError: unknown = null
 let pendingDesktopResetNotice: PersistedDesktopResetNotice | null = null
 
+interface CachedSliceRedaction {
+  raw: string
+  redacted: string
+  secrets: SecretMap
+  serializedSecrets: Map<string, string>
+}
+const sliceRedactionCache = new Map<string, CachedSliceRedaction>()
+
 const isRef = (value: unknown): value is string => typeof value === 'string' && value.startsWith(PREFIX)
 
 function hasDanglingValue(value: unknown, known: SecretMap): boolean {
@@ -437,6 +445,20 @@ export function hydrateCredentials<T>(value: T): T {
 /** True when the persisted Redux record goes through this credential-aware storage. */
 export const credentialStorageEnabled = runtimeCapabilities.android || desktopCredentialStoreAvailable()
 
+function isCachedSliceValid(
+  cached: CachedSliceRedaction | undefined,
+  raw: string,
+  refBySerializedSecret: Map<string, string>
+): cached is CachedSliceRedaction {
+  if (!cached || cached.raw !== raw) return false
+  for (const [ref, serialized] of cached.serializedSecrets.entries()) {
+    if (refBySerializedSecret.get(serialized) !== ref) {
+      return false
+    }
+  }
+  return true
+}
+
 function redactState(value: string) {
   const nextSecrets: SecretMap = {}
   const refBySerializedSecret = new Map<string, string>()
@@ -447,26 +469,74 @@ function redactState(value: string) {
     }
   }
 
-  const redacted = mapCredentials(
-    value,
-    (secret) => {
-      if (secret === '' || secret == null || (typeof secret === 'object' && !Object.keys(secret).length)) return secret
-      const resolved = isRef(secret) ? secrets[secret] : secret
-      if (resolved === undefined) throw new Error('Credential unavailable')
-      const serialized = JSON.stringify(resolved)
-      let ref = serialized !== undefined ? refBySerializedSecret.get(serialized) : undefined
-      if (!ref) {
-        ref = `${PREFIX}${crypto.randomUUID()}`
-        if (serialized !== undefined) {
-          refBySerializedSecret.set(serialized, ref)
+  const visitSecret = (secret: unknown, targetSecrets: SecretMap, targetSerialized?: Map<string, string>) => {
+    if (secret === '' || secret == null || (typeof secret === 'object' && !Object.keys(secret).length)) return secret
+    const resolved = isRef(secret) ? secrets[secret] : secret
+    if (resolved === undefined) throw new Error('Credential unavailable')
+    const serialized = JSON.stringify(resolved)
+    let ref = serialized !== undefined ? refBySerializedSecret.get(serialized) : undefined
+    if (!ref) {
+      ref = `${PREFIX}${crypto.randomUUID()}`
+      if (serialized !== undefined) {
+        refBySerializedSecret.set(serialized, ref)
+      }
+    }
+    targetSecrets[ref] = resolved
+    if (targetSerialized && serialized !== undefined) {
+      targetSerialized.set(ref, serialized)
+    }
+    return ref
+  }
+
+  if (/^\s*\{/.test(value)) {
+    let outer: unknown
+    try {
+      outer = JSON.parse(value)
+    } catch {
+      outer = null
+    }
+    if (isPlainObject(outer)) {
+      const redactedOuter: Record<string, unknown> = {}
+      for (const [sliceKey, sliceVal] of Object.entries(outer)) {
+        if (typeof sliceVal === 'string' && CREDENTIAL_SLICES.has(sliceKey)) {
+          const cached = sliceRedactionCache.get(sliceKey)
+          if (isCachedSliceValid(cached, sliceVal, refBySerializedSecret)) {
+            redactedOuter[sliceKey] = cached.redacted
+            Object.assign(nextSecrets, cached.secrets)
+            continue
+          }
+          const sliceSecrets: SecretMap = {}
+          const sliceSerialized = new Map<string, string>()
+          const redactedSlice = mapCredentials(
+            sliceVal,
+            (secret) => visitSecret(secret, sliceSecrets, sliceSerialized),
+            sliceKey,
+            true
+          ) as string
+          sliceRedactionCache.set(sliceKey, {
+            raw: sliceVal,
+            redacted: redactedSlice,
+            secrets: sliceSecrets,
+            serializedSecrets: sliceSerialized
+          })
+          redactedOuter[sliceKey] = redactedSlice
+          Object.assign(nextSecrets, sliceSecrets)
+        } else if (typeof sliceVal === 'string' && !sliceVal.includes(PREFIX) && !secretField.test(sliceKey)) {
+          redactedOuter[sliceKey] = sliceVal
+        } else {
+          redactedOuter[sliceKey] = mapCredentials(
+            sliceVal,
+            (secret) => visitSecret(secret, nextSecrets),
+            sliceKey,
+            true
+          )
         }
       }
-      nextSecrets[ref] = resolved
-      return ref
-    },
-    '',
-    true
-  ) as string
+      return { redacted: JSON.stringify(redactedOuter), nextSecrets }
+    }
+  }
+
+  const redacted = mapCredentials(value, (secret) => visitSecret(secret, nextSecrets), '', true) as string
   return { redacted, nextSecrets }
 }
 
@@ -488,14 +558,16 @@ async function saveDesktopState(key: string, value: string, prune: boolean) {
   const shouldPrune = prune && key === 'persist:cherry-studio'
   const allPresent = hasAllSecrets(committedSecrets, nextSecrets)
   const removed = hasRemovedSecrets(committedSecrets, nextSecrets)
+  const previousState = localStorage.getItem(key)
   if (allPresent && (!shouldPrune || !removed)) {
-    localStorage.setItem(key, redacted)
+    if (previousState !== redacted) {
+      localStorage.setItem(key, redacted)
+    }
     return
   }
 
   const previousSecrets = secrets
   const previousCommitted = committedSecrets
-  const previousState = localStorage.getItem(key)
 
   if (!allPresent) {
     await invoke('write_secure_credentials', { value: JSON.stringify(nextSecrets), replace: false })
@@ -505,7 +577,9 @@ async function saveDesktopState(key: string, value: string, prune: boolean) {
   }
 
   try {
-    localStorage.setItem(key, redacted)
+    if (previousState !== redacted) {
+      localStorage.setItem(key, redacted)
+    }
   } catch (error) {
     secrets = previousSecrets
     committedSecrets = previousCommitted
@@ -528,6 +602,7 @@ async function saveDesktopState(key: string, value: string, prune: boolean) {
 }
 
 async function initializeDesktopCredentials() {
+  sliceRedactionCache.clear()
   const parsed = await readDesktopStoreMap()
   secrets = parsed
   committedSecrets = { ...parsed }
@@ -543,7 +618,9 @@ async function initializeDesktopCredentials() {
       const mergedNotice = persistDesktopResetNotice(notice)
       if (isMain) {
         pendingDesktopResetNotice = mergedNotice
-        localStorage.setItem('persist:cherry-studio', healed)
+        if (healed !== old) {
+          localStorage.setItem('persist:cherry-studio', healed)
+        }
       }
     }
     // MiniWindow never mutates persist:cherry-studio or credentials.json; MainWindow owns migration and pruning.
@@ -560,8 +637,11 @@ async function savePrivateState(key: string, value: string) {
     key === 'persist:cherry-studio'
       ? secretsEqual(committedSecrets, nextSecrets)
       : hasAllSecrets(committedSecrets, nextSecrets)
+  const previousState = localStorage.getItem(key)
   if (unchanged) {
-    localStorage.setItem(key, redacted)
+    if (previousState !== redacted) {
+      localStorage.setItem(key, redacted)
+    }
     return
   }
   const previousSecrets = secrets
@@ -570,8 +650,9 @@ async function savePrivateState(key: string, value: string) {
   await mobileCommand('writeCredentials', { value: JSON.stringify(mergedSecrets) })
   secrets = mergedSecrets
   committedSecrets = mergedSecrets
-  const previousState = localStorage.getItem(key)
-  localStorage.setItem(key, redacted)
+  if (previousState !== redacted) {
+    localStorage.setItem(key, redacted)
+  }
   // Prune stale keys only when persist:cherry-studio actually dropped secret references.
   if (key === 'persist:cherry-studio' && hasRemovedSecrets(mergedSecrets, nextSecrets)) {
     try {
@@ -593,6 +674,7 @@ export async function initializeMobileCredentials() {
     if (desktopCredentialStoreAvailable()) await initializeDesktopCredentials()
     return
   }
+  sliceRedactionCache.clear()
   const result = await mobileCommand<{ value: string }>('readCredentials')
   const parsed = JSON.parse(result.value)
   if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('Invalid secure credential store')
@@ -664,6 +746,7 @@ export const mobilePersistStorage = {
       else if (desktopCredentialStoreAvailable()) await invoke('clear_secure_credentials')
       secrets = {}
       committedSecrets = {}
+      sliceRedactionCache.clear()
     }
   }
 }

@@ -42,30 +42,79 @@ const RETIRED_STATE_SLICES = [
   'docprocess'
 ] as const
 
+const RETIRED_SETTINGS_KEYS = [
+  'targetLanguage',
+  'proxyMode',
+  'proxyUrl',
+  'proxyBypassRules',
+  'showMessageDivider',
+  'testPlan',
+  'testChannel',
+  'codeExecution',
+  'codePreview',
+  'translateModelPrompt',
+  'autoTranslateWithSpace',
+  'showTranslateConfirm',
+  'enableQuickAssistant',
+  'clickTrayToShowQuickAssistant',
+  'markdownExportPath',
+  'defaultAgent',
+  'agentssubscribeUrl',
+  'maxKeepAliveMinapps',
+  'showOpenedMinappsInSidebar',
+  'minappsOpenLinkExternal',
+  'minAppRegion',
+  'spellCheckLanguages',
+  'disableHardwareAcceleration',
+  'useSystemTitleBar',
+  'defaultPaintingProvider',
+  'enableDeveloperMode',
+  'apiServer'
+] as const
+
+const RETIRED_SHORTCUT_KEYS = new Set(['selection_assistant_toggle', 'selection_assistant_select_text'])
+
 /** Runs at both rehydration and backup restore boundaries. Never traverses chat messages. */
 export function sanitizeState<T extends State>(state: T, resetProviders = false): T {
   for (const slice of RETIRED_STATE_SLICES) {
     delete state[slice]
   }
-  if (state.settings?.mathEngine === 'MathJax') {
-    state.settings.mathEngine = 'KaTeX'
+  if (state.settings && typeof state.settings === 'object') {
+    for (const key of RETIRED_SETTINGS_KEYS) {
+      delete state.settings[key]
+    }
+    if (state.settings.mathEngine === 'MathJax') {
+      state.settings.mathEngine = 'KaTeX'
+    }
+    if (typeof state.settings.language === 'string' && state.settings.language !== 'zh-CN') {
+      state.settings.language = 'zh-CN'
+    }
   }
   if (state.llm) {
     delete state.llm.settings
     delete state.llm.modelTestSelection
     delete state.llm.modelTestConcurrency
+    delete state.llm.translateModel
   }
   if (resetProviders && state.llm) {
     state.llm.providers = []
-    for (const key of ['defaultModel', 'topicNamingModel', 'quickModel', 'translateModel']) delete state.llm[key]
+    for (const key of ['defaultModel', 'topicNamingModel', 'quickModel']) delete state.llm[key]
   }
   const providers = state.llm?.providers
   if (Array.isArray(providers)) {
     state.llm.providers = providers.filter((p) => p && ['openai-response', 'anthropic'].includes(p.type))
-    for (const key of ['defaultModel', 'topicNamingModel', 'quickModel', 'translateModel']) {
+    for (const key of ['defaultModel', 'topicNamingModel', 'quickModel']) {
       const model = state.llm[key]
       if (model && !state.llm.providers.some((p) => p.id === model.provider)) delete state.llm[key]
     }
+  }
+  if (Array.isArray(state.shortcuts?.shortcuts)) {
+    state.shortcuts.shortcuts = state.shortcuts.shortcuts.filter(
+      (shortcut: any) => !shortcut || !RETIRED_SHORTCUT_KEYS.has(shortcut.key)
+    )
+  }
+  if (state.inputTools && typeof state.inputTools === 'object') {
+    delete state.inputTools.sessionToolOrder
   }
   const assistants = state.assistants
   const entries = [assistants?.defaultAssistant, ...(assistants?.assistants ?? []), ...(assistants?.presets ?? [])]

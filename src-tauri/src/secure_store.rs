@@ -35,7 +35,7 @@ fn write_map_at(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     fs::create_dir_all(parent)
         .map_err(|_| String::from("Secure credential store is unavailable"))?;
 
-    let payload = serde_json::to_vec(&Value::Object(map.clone()))
+    let payload = serde_json::to_vec(map)
         .map_err(|_| String::from("Secure credential store operation failed"))?;
     let temp_path = parent.join(format!(
         ".{CREDENTIALS_FILE_NAME}.tmp-{}",

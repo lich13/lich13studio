@@ -1,9 +1,12 @@
 import { isMac, isWin } from '@renderer/config/constant'
-import { useNavbarPosition, useSettings } from '@renderer/hooks/useSettings'
+import { useNavbarPosition, useSetting } from '@renderer/hooks/useSettings'
 import useUserTheme from '@renderer/hooks/useUserTheme'
+import { mobileCommand, runtimeCapabilities } from '@renderer/services/mobile/runtime'
+import { useAppDispatch } from '@renderer/store'
+import { setTheme as setThemeAction } from '@renderer/store/settings'
 import { ThemeMode } from '@renderer/types'
 import type { PropsWithChildren } from 'react'
-import React, { createContext, use, useEffect, useState } from 'react'
+import React, { createContext, use, useCallback, useEffect, useMemo, useState } from 'react'
 
 interface ThemeContextType {
   theme: ThemeMode
@@ -32,34 +35,48 @@ const tailwindThemeChange = (theme: ThemeMode) => {
 const getSystemTheme = () =>
   window.matchMedia('(prefers-color-scheme: dark)').matches ? ThemeMode.dark : ThemeMode.light
 
-const resolveActualTheme = (theme: ThemeMode) => (theme === ThemeMode.system ? getSystemTheme() : theme)
-
 export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
-  // 用户设置的主题
-  const { theme: settedTheme, setTheme: setSettedTheme, language } = useSettings()
-  const [actualTheme, setActualTheme] = useState<ThemeMode>(() => resolveActualTheme(settedTheme))
+  const dispatch = useAppDispatch()
+  const rawSettedTheme = useSetting('theme')
+  const settedTheme =
+    rawSettedTheme === ThemeMode.dark || rawSettedTheme === ThemeMode.light || rawSettedTheme === ThemeMode.system
+      ? rawSettedTheme
+      : ThemeMode.system
+  const [systemTheme, setSystemTheme] = useState<ThemeMode>(getSystemTheme)
+  const [nativeThemeOverride, setNativeThemeOverride] = useState<ThemeMode | null>(null)
   const { initUserTheme } = useUserTheme()
   const { navbarPosition } = useNavbarPosition()
 
-  const toggleTheme = () => {
+  const actualTheme = settedTheme === ThemeMode.system ? (nativeThemeOverride ?? systemTheme) : settedTheme
+
+  const setSettedTheme = useCallback(
+    (next: ThemeMode) => {
+      setNativeThemeOverride(null)
+      dispatch(setThemeAction(next))
+    },
+    [dispatch]
+  )
+
+  const toggleTheme = useCallback(() => {
     const nextTheme = {
       [ThemeMode.light]: ThemeMode.dark,
       [ThemeMode.dark]: ThemeMode.system,
       [ThemeMode.system]: ThemeMode.light
     }[settedTheme]
     setSettedTheme(nextTheme || ThemeMode.system)
-  }
+  }, [setSettedTheme, settedTheme])
 
   useEffect(() => {
-    setActualTheme(resolveActualTheme(settedTheme))
-  }, [settedTheme])
+    if (rawSettedTheme !== settedTheme) {
+      dispatch(setThemeAction(ThemeMode.system))
+    }
+  }, [dispatch, rawSettedTheme, settedTheme])
 
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
     const handleSystemThemeChange = () => {
-      if (settedTheme === ThemeMode.system) {
-        setActualTheme(getSystemTheme())
-      }
+      setNativeThemeOverride(null)
+      setSystemTheme(getSystemTheme())
     }
 
     if (typeof mediaQuery.addEventListener === 'function') {
@@ -69,49 +86,45 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
 
     mediaQuery.addListener(handleSystemThemeChange)
     return () => mediaQuery.removeListener(handleSystemThemeChange)
-  }, [settedTheme])
+  }, [])
 
   useEffect(() => {
     document.body.setAttribute('os', isMac ? 'mac' : isWin ? 'windows' : 'linux')
     document.body.setAttribute('theme-mode', actualTheme)
-    if (actualTheme === ThemeMode.dark) {
-      document.body.classList.remove('light')
-      document.body.classList.add('dark')
-    } else {
-      document.body.classList.remove('dark')
-      document.body.classList.add('light')
-    }
+    document.body.classList.toggle('dark', actualTheme === ThemeMode.dark)
+    document.body.classList.toggle('light', actualTheme !== ThemeMode.dark)
     document.body.setAttribute('navbar-position', navbarPosition)
-    document.documentElement.lang = language
-
-    // if theme is old auto, then set theme to system
-    // we can delete this after next big release
-    if (settedTheme !== ThemeMode.dark && settedTheme !== ThemeMode.light && settedTheme !== ThemeMode.system) {
-      setSettedTheme(ThemeMode.system)
-    }
-
+    document.documentElement.lang = 'zh-CN'
+    tailwindThemeChange(actualTheme)
     initUserTheme()
-  }, [actualTheme, initUserTheme, language, navbarPosition, setSettedTheme, settedTheme])
+
+    if (runtimeCapabilities.android) {
+      const isDark = actualTheme === ThemeMode.dark
+      void mobileCommand('setSystemBars', {
+        dark: isDark,
+        backgroundColor: isDark ? '#181818' : '#ffffff'
+      }).catch(() => {})
+    }
+  }, [actualTheme, initUserTheme, navbarPosition])
 
   useEffect(() => {
     return window.api.onThemeUpdated((theme: ThemeMode) => {
-      setActualTheme(theme)
+      if (theme === ThemeMode.dark || theme === ThemeMode.light) {
+        setNativeThemeOverride(theme)
+      }
     })
   }, [])
-
-  useEffect(() => {
-    tailwindThemeChange(actualTheme)
-  }, [actualTheme])
 
   useEffect(() => {
     void window.api.setTheme(settedTheme)
   }, [settedTheme])
 
-  return (
-    <ThemeContext value={{ theme: actualTheme, settedTheme, toggleTheme, setTheme: setSettedTheme }}>
-      {children}
-    </ThemeContext>
+  const contextValue = useMemo(
+    () => ({ theme: actualTheme, settedTheme, toggleTheme, setTheme: setSettedTheme }),
+    [actualTheme, settedTheme, toggleTheme, setSettedTheme]
   )
+
+  return <ThemeContext value={contextValue}>{children}</ThemeContext>
 }
 
 export const useTheme = () => use(ThemeContext)

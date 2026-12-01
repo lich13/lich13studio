@@ -199,15 +199,27 @@ const buildSearchSnippet = (text: string, terms: string[], matchMode: KeywordMat
 }
 
 const MARKDOWN_OR_HTML_CHAR_REGEX = /[*_`\]<#]/
+const ORDERED_CHARS_MAX_GAP = 48
 
 function containsOrderedChars(haystackLower: string, needleLower: string): boolean {
-  let pos = 0
-  for (let i = 0; i < needleLower.length; i += 1) {
-    pos = haystackLower.indexOf(needleLower[i], pos)
-    if (pos === -1) return false
-    pos += 1
+  if (!needleLower) return true
+  const maxSpan = needleLower.length * 4 + 128
+  let startPos = haystackLower.indexOf(needleLower[0], 0)
+  while (startPos !== -1) {
+    let pos = startPos + 1
+    let matched = true
+    for (let i = 1; i < needleLower.length; i += 1) {
+      const nextPos = haystackLower.indexOf(needleLower[i], pos)
+      if (nextPos === -1 || nextPos - pos > ORDERED_CHARS_MAX_GAP || nextPos - startPos > maxSpan) {
+        matched = false
+        break
+      }
+      pos = nextPos + 1
+    }
+    if (matched) return true
+    startPos = haystackLower.indexOf(needleLower[0], startPos + 1)
   }
-  return true
+  return false
 }
 
 export async function scanHistoryMatches({
@@ -659,6 +671,9 @@ const Container = styled.div`
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  html[data-runtime='android'] & {
+    padding: 12px 14px;
+  }
 `
 
 const SearchStats = styled.div`
@@ -671,9 +686,10 @@ const SearchToolbar = styled.div`
   width: 100%;
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
   justify-content: flex-start;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   margin-bottom: 8px;
 `
 

@@ -1,21 +1,13 @@
 import { ErrorBoundary } from '@renderer/components/ErrorBoundary'
-import type { ToolResponseStatus } from '@renderer/types'
 import type { ToolMessageBlock } from '@renderer/types/newMessage'
 import { Collapse, type CollapseProps } from 'antd'
 import { Wrench } from 'lucide-react'
-import { AnimatePresence, motion } from 'motion/react'
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
 
-import { useToolApproval } from '../Tools/hooks/useToolApproval'
-import { getEffectiveStatus, type ToolStatus } from '../Tools/MessageAgentTools/GenericTools'
 import MessageTools from '../Tools/MessageTools'
-import ToolApprovalActionsComponent from '../Tools/ToolApprovalActions'
-import ToolHeader from '../Tools/ToolHeader'
 import BlockErrorFallback from './BlockErrorFallback'
-
-// ============ Styled Components ============
 
 const Container = styled.div`
   width: fit-content;
@@ -83,210 +75,55 @@ const ScrollableToolList = styled.div`
   gap: 4px;
 `
 
-const ToolItem = styled.div<{ $isCompleted: boolean }>`
-  opacity: ${(props) => (props.$isCompleted ? 0.7 : 1)};
-  transition: opacity 0.2s;
+const ToolItem = styled.div`
+  opacity: 0.85;
 `
-
-const AnimatedHeaderWrapper = styled(motion.div)`
-  display: inline-block;
-`
-
-const HeaderWithActions = styled.div`
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  justify-content: space-between;
-`
-
-// ============ Types & Helpers ============
 
 interface Props {
   blocks: ToolMessageBlock[]
 }
 
-function isHistoricalBlock(block: ToolMessageBlock): boolean {
-  const tool = block.metadata?.rawMcpToolResponse?.tool
-  return tool?.type === 'mcp' || Boolean(tool?.name.startsWith('mcp__'))
-}
-
-function isCompletedStatus(status: ToolResponseStatus | undefined): boolean {
-  return status === 'done' || status === 'error' || status === 'cancelled'
-}
-
-// Get effective UI status for a block
-function getBlockEffectiveStatus(block: ToolMessageBlock): ToolStatus {
-  const toolResponse = block.metadata?.rawMcpToolResponse
-  if (isHistoricalBlock(block)) return 'done'
-  return getEffectiveStatus(toolResponse?.status, false)
-}
-
-// Animation variants for smooth header transitions
-const headerVariants = {
-  enter: { x: 20, opacity: 0 },
-  center: { x: 0, opacity: 1, transition: { duration: 0.2, ease: 'easeOut' as const } },
-  exit: { x: -20, opacity: 0, transition: { duration: 0.15 } }
-}
-
-// ============ Sub-Components ============
-
-// Component for rendering a block with approval actions
-interface WaitingToolHeaderProps {
-  block: ToolMessageBlock
-}
-
-const WaitingToolHeader = React.memo(({ block }: WaitingToolHeaderProps) => {
-  const approval = useToolApproval(block)
-  const toolResponse = block.metadata?.rawMcpToolResponse
-  const effectiveStatus = getEffectiveStatus(toolResponse?.status, approval.isWaiting)
-
-  return (
-    <HeaderWithActions>
-      <ToolHeader block={block} variant="collapse-label" status={effectiveStatus} />
-      {(approval.isWaiting || approval.isExecuting) && <ToolApprovalActionsComponent {...approval} compact />}
-    </HeaderWithActions>
-  )
-})
-WaitingToolHeader.displayName = 'WaitingToolHeader'
-
-interface GroupHeaderContentProps {
-  blocks: ToolMessageBlock[]
-  allCompleted: boolean
-}
-
-const GroupHeaderContent = React.memo(({ blocks, allCompleted }: GroupHeaderContentProps) => {
+const GroupHeaderContent = React.memo(({ count }: { count: number }) => {
   const { t } = useTranslation()
-
-  if (allCompleted) {
-    return (
-      <GroupHeader>
-        <Wrench size={14} className="tool-icon" />
-        <span className="tool-count">{t('message.tools.groupHeader', { count: blocks.length })}</span>
-      </GroupHeader>
-    )
-  }
-
-  // Find blocks actually waiting for approval (using effective status)
-  const waitingBlocks = blocks.filter((block) => getBlockEffectiveStatus(block) === 'waiting')
-
-  // Prioritize showing waiting blocks that need approval
-  const lastWaitingBlock = waitingBlocks[waitingBlocks.length - 1]
-  if (lastWaitingBlock) {
-    return (
-      <AnimatePresence mode="wait">
-        <AnimatedHeaderWrapper
-          key={lastWaitingBlock.id}
-          variants={headerVariants}
-          initial="enter"
-          animate="center"
-          exit="exit">
-          <WaitingToolHeader block={lastWaitingBlock} />
-        </AnimatedHeaderWrapper>
-      </AnimatePresence>
-    )
-  }
-
-  // Find running blocks (invoking or streaming)
-  const runningBlocks = blocks.filter((block) => {
-    const status = getBlockEffectiveStatus(block)
-    return status === 'invoking' || status === 'streaming'
-  })
-
-  // Get the last running block (most recent) and render with animation
-  const lastRunningBlock = runningBlocks[runningBlocks.length - 1]
-  if (lastRunningBlock) {
-    return (
-      <AnimatePresence mode="wait">
-        <AnimatedHeaderWrapper
-          key={lastRunningBlock.id}
-          variants={headerVariants}
-          initial="enter"
-          animate="center"
-          exit="exit">
-          <ToolHeader block={lastRunningBlock} variant="collapse-label" />
-        </AnimatedHeaderWrapper>
-      </AnimatePresence>
-    )
-  }
-
-  // Fallback
   return (
     <GroupHeader>
       <Wrench size={14} className="tool-icon" />
-      <span className="tool-count">{t('message.tools.groupHeader', { count: blocks.length })}</span>
+      <span className="tool-count">{t('message.tools.groupHeader', { count })}</span>
     </GroupHeader>
   )
 })
 GroupHeaderContent.displayName = 'GroupHeaderContent'
 
-// Component for tool list content with auto-scroll
-interface ToolListContentProps {
-  blocks: ToolMessageBlock[]
-  scrollRef: React.RefObject<HTMLDivElement | null>
-}
-
-const ToolListContent = React.memo(({ blocks, scrollRef }: ToolListContentProps) => (
-  <ScrollableToolList ref={scrollRef}>
-    {blocks.map((block) => {
-      const status = block.metadata?.rawMcpToolResponse?.status
-      const isCompleted = isHistoricalBlock(block) || isCompletedStatus(status)
-      return (
-        <ToolItem key={block.id} data-block-id={block.id} $isCompleted={isCompleted}>
-          <ErrorBoundary fallbackComponent={BlockErrorFallback}>
-            <MessageTools block={block} />
-          </ErrorBoundary>
-        </ToolItem>
-      )
-    })}
+const ToolListContent = React.memo(({ blocks }: { blocks: ToolMessageBlock[] }) => (
+  <ScrollableToolList>
+    {blocks.map((block) => (
+      <ToolItem key={block.id} data-block-id={block.id}>
+        <ErrorBoundary fallbackComponent={BlockErrorFallback}>
+          <MessageTools block={block} />
+        </ErrorBoundary>
+      </ToolItem>
+    ))}
   </ScrollableToolList>
 ))
 ToolListContent.displayName = 'ToolListContent'
 
-// ============ Main Component ============
-
 const ToolBlockGroup: React.FC<Props> = ({ blocks }) => {
   const [activeKey, setActiveKey] = useState<string[]>([])
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const userExpandedRef = useRef(false)
-
-  const allCompleted = useMemo(() => {
-    return blocks.every((block) => {
-      const status = block.metadata?.rawMcpToolResponse?.status
-      return isHistoricalBlock(block) || isCompletedStatus(status)
-    })
-  }, [blocks])
-
-  const currentRunningBlock = useMemo(() => {
-    return blocks.find((block) => {
-      const status = block.metadata?.rawMcpToolResponse?.status
-      return !isHistoricalBlock(block) && !isCompletedStatus(status)
-    })
-  }, [blocks])
-
-  useEffect(() => {
-    if (activeKey.includes('tool-group') && currentRunningBlock && scrollRef.current) {
-      const element = scrollRef.current.querySelector(`[data-block-id="${currentRunningBlock.id}"]`)
-      element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    }
-  }, [activeKey, currentRunningBlock])
 
   const handleChange = (keys: string | string[]) => {
-    const keyArray = Array.isArray(keys) ? keys : [keys]
-    const isExpanding = keyArray.includes('tool-group')
-    userExpandedRef.current = isExpanding
-    setActiveKey(keyArray)
+    setActiveKey(Array.isArray(keys) ? keys : [keys])
   }
 
-  const items: CollapseProps['items'] = useMemo(() => {
-    return [
+  const items: CollapseProps['items'] = useMemo(
+    () => [
       {
         key: 'tool-group',
-        label: <GroupHeaderContent blocks={blocks} allCompleted={allCompleted} />,
-        children: <ToolListContent blocks={blocks} scrollRef={scrollRef} />
+        label: <GroupHeaderContent count={blocks.length} />,
+        children: <ToolListContent blocks={blocks} />
       }
-    ]
-  }, [blocks, allCompleted])
+    ],
+    [blocks]
+  )
 
   return (
     <Container>

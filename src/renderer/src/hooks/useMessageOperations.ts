@@ -14,6 +14,7 @@ import {
   clearTopicMessagesThunk,
   cloneMessagesToNewTopicThunk,
   deleteMessageGroupThunk,
+  deleteMessagesThunk,
   deleteSingleMessageThunk,
   initiateTranslationThunk,
   regenerateAssistantResponseThunk,
@@ -62,6 +63,13 @@ export function useMessageOperations(topic: Topic) {
   const deleteMessage = useCallback(
     async (id: string) => {
       await dispatch(deleteSingleMessageThunk(topic.id, id))
+    },
+    [dispatch, topic.id]
+  )
+
+  const deleteMessages = useCallback(
+    async (ids: string[]) => {
+      await dispatch(deleteMessagesThunk(topic.id, ids))
     },
     [dispatch, topic.id]
   )
@@ -171,6 +179,7 @@ export function useMessageOperations(topic: Topic) {
     const blocksToPersist: MessageBlock[] = []
     const persistTasks: Promise<unknown>[] = []
     const pausedAt = new Date().toISOString()
+    const messageUpdatesById = new Map<string, Partial<Message>>()
 
     for (const message of streamingMessages) {
       const messageUpdates = {
@@ -185,7 +194,7 @@ export function useMessageOperations(topic: Topic) {
           updates: messageUpdates
         })
       )
-      persistTasks.push(dbService.updateMessage(topic.id, message.id, messageUpdates))
+      messageUpdatesById.set(message.id, messageUpdates)
 
       for (const blockId of message.blocks || []) {
         cancelThrottledBlockUpdate(blockId)
@@ -197,6 +206,13 @@ export function useMessageOperations(topic: Topic) {
           blocksToPersist.push(latestBlock ?? ({ ...block, ...changes } as MessageBlock))
         }
       }
+    }
+
+    if (streamingMessages.length === 1) {
+      const single = streamingMessages[0]
+      persistTasks.push(dbService.updateMessage(topic.id, single.id, messageUpdatesById.get(single.id)!))
+    } else if (messageUpdatesById.size > 1) {
+      persistTasks.push(dbService.updateMessages(topic.id, messageUpdatesById))
     }
 
     if (blocksToPersist.length > 0) {
@@ -493,6 +509,7 @@ export function useMessageOperations(topic: Topic) {
   return {
     displayCount,
     deleteMessage,
+    deleteMessages,
     deleteGroupMessages,
     editMessage,
     resendMessage,

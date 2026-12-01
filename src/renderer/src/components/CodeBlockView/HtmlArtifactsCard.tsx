@@ -44,14 +44,17 @@ const HtmlArtifactsCard: FC<Props> = ({ html, onSave, isStreaming = false }) => 
   }
 
   const handleOpenExternal = async () => {
-    const path = await window.api.file.createTempFile('artifacts-preview.html')
-    await window.api.file.write(path, htmlContent)
-    const filePath = `file://${path}`
-
-    if (window.api.shell?.openExternal) {
-      void window.api.shell.openExternal(filePath)
-    } else {
-      logger.error(t('chat.artifacts.preview.openExternal.error.content'))
+    const fileName = `${getFileNameFromHtmlTitle(title) || 'artifacts-preview'}.html`
+    try {
+      if (window.api?.shell?.openHtmlArtifact) {
+        await window.api.shell.openHtmlArtifact(htmlContent, fileName)
+        return
+      }
+      throw new Error('openHtmlArtifact unavailable')
+    } catch (error) {
+      logger.error('Failed to open HTML artifact externally:', error as Error)
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : ''
+      window.toast.error(`${t('chat.artifacts.preview.openExternal.error.content')}${detail}`)
     }
   }
 

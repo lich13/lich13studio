@@ -2,10 +2,11 @@ import { DraggableList } from '@renderer/components/DraggableList'
 import FileItem from '@renderer/components/FileItem'
 import { DeleteIcon, EditIcon } from '@renderer/components/Icons'
 import { useTheme } from '@renderer/context/ThemeProvider'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import QuickPhraseService from '@renderer/services/QuickPhraseService'
 import type { QuickPhrase } from '@renderer/types'
 import { Button, Flex, Input, Modal, Popconfirm, Space } from 'antd'
-import { CircleAlert, PlusIcon } from 'lucide-react'
+import { ArrowDown, ArrowUp, CircleAlert, PlusIcon } from 'lucide-react'
 import type { FC } from 'react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -71,6 +72,15 @@ const QuickPhraseSettings: FC = () => {
 
   const reversedPhrases = [...phrasesList].reverse()
 
+  const movePhrase = (displayIndex: number, delta: number) => {
+    const targetIndex = displayIndex + delta
+    if (targetIndex < 0 || targetIndex >= reversedPhrases.length) return
+    const next = [...reversedPhrases]
+    const [moved] = next.splice(displayIndex, 1)
+    next.splice(targetIndex, 0, moved)
+    void handleUpdateOrder([...next].reverse())
+  }
+
   return (
     <SettingContainer theme={theme}>
       <SettingGroup style={{ marginBottom: 0 }} theme={theme}>
@@ -87,7 +97,7 @@ const QuickPhraseSettings: FC = () => {
               style={{ paddingBottom: dragging ? '34px' : 0 }}
               onDragStart={() => setDragging(true)}
               onDragEnd={() => setDragging(false)}>
-              {(phrase) => (
+              {(phrase, index) => (
                 <FileItem
                   key={phrase.id}
                   fileInfo={{
@@ -95,7 +105,27 @@ const QuickPhraseSettings: FC = () => {
                     ext: '.txt',
                     extra: phrase.content,
                     actions: (
-                      <Flex gap={4} style={{ opacity: 0.6 }}>
+                      <Flex gap={4} style={{ opacity: runtimeCapabilities.android ? 1 : 0.6 }}>
+                        {runtimeCapabilities.android && (
+                          <>
+                            <Button
+                              key="up"
+                              type="text"
+                              aria-label={t('mobile.sort.moveUp')}
+                              disabled={index === 0}
+                              icon={<ArrowUp size={15} />}
+                              onClick={() => movePhrase(index, -1)}
+                            />
+                            <Button
+                              key="down"
+                              type="text"
+                              aria-label={t('mobile.sort.moveDown')}
+                              disabled={index === reversedPhrases.length - 1}
+                              icon={<ArrowDown size={15} />}
+                              onClick={() => movePhrase(index, 1)}
+                            />
+                          </>
+                        )}
                         <Button
                           key="edit"
                           type="text"
@@ -168,7 +198,7 @@ const Label = styled.div`
 
 const QuickPhraseList = styled.div`
   width: 100%;
-  height: calc(100vh - 162px);
+  height: calc(var(--app-viewport-height, 100vh) - 162px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;

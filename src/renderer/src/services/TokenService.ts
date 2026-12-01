@@ -1,12 +1,15 @@
 import type { Assistant, FileMetadata, Usage } from '@renderer/types'
 import { FILE_TYPE } from '@renderer/types'
-import type { Message } from '@renderer/types/newMessage'
-import { findFileBlocks, getMainTextContent, getThinkingContent } from '@renderer/utils/messageUtils/find'
+import type { ImageMessageBlock, Message } from '@renderer/types/newMessage'
+import * as messageFind from '@renderer/utils/messageUtils/find'
 import takeRight from 'lodash/takeRight'
 import { approximateTokenSize } from 'tokenx'
 
 import { getAssistantSettings } from './AssistantService'
 import { filterAfterContextClearMessages, filterMessages } from './MessagesService'
+
+const getFindImageBlocks = (message: Message): ImageMessageBlock[] =>
+  typeof messageFind.findImageBlocks === 'function' ? messageFind.findImageBlocks(message) : []
 
 const MAX_CACHED_MESSAGE_TOKENS = 512
 const messageTokenCache = new Map<string, number>()
@@ -60,8 +63,8 @@ async function getFileContent(file: FileMetadata) {
 async function getMessageParam(message: Message): Promise<MessageItem[]> {
   const param: MessageItem[] = []
 
-  const content = getMainTextContent(message)
-  const files = findFileBlocks(message)
+  const content = messageFind.getMainTextContent(message)
+  const files = messageFind.findFileBlocks(message)
 
   param.push({
     role: message.role,
@@ -69,15 +72,48 @@ async function getMessageParam(message: Message): Promise<MessageItem[]> {
   })
 
   if (files.length > 0) {
-    for (const file of files) {
+    const fileContents = await Promise.all(files.map((file) => getFileContent(file.file)))
+    for (const fileContent of fileContents) {
       param.push({
         role: 'assistant',
-        content: await getFileContent(file.file)
+        content: fileContent
       })
     }
   }
 
   return param
+}
+
+function collectMessageImageFiles(message: Message): FileMetadata[] {
+  const fileBlocks = messageFind.findFileBlocks(message)
+  const imageBlocks = getFindImageBlocks(message)
+  const seenIds = new Set<string>()
+  const images: FileMetadata[] = []
+
+  for (const block of fileBlocks) {
+    if (block.file?.type === FILE_TYPE.IMAGE) {
+      if (block.file.id) seenIds.add(block.file.id)
+      images.push(block.file)
+    }
+  }
+
+  for (const block of imageBlocks) {
+    if (block.file) {
+      if (block.file.id && seenIds.has(block.file.id)) continue
+      if (block.file.id) seenIds.add(block.file.id)
+      images.push(block.file)
+    }
+  }
+
+  return images
+}
+
+function computeEffectiveImageTokens(images: readonly FileMetadata[]): number {
+  let imageTokens = 0
+  for (const image of images) {
+    imageTokens += estimateImageTokens(image)
+  }
+  return imageTokens > 0 ? Math.max(1, imageTokens - 7) : 0
 }
 
 /**
@@ -136,24 +172,12 @@ export async function estimateUserPromptUsage({
 }
 
 export async function estimateMessageUsage(message: Partial<Message>): Promise<Usage> {
-  const fileBlocks = findFileBlocks(message as Message)
-  const files = fileBlocks.map((f) => f.file)
+  const images = collectMessageImageFiles(message as Message)
+  const effectiveImageTokens = computeEffectiveImageTokens(images)
 
-  let imageTokens = 0
-
-  if (files.length > 0) {
-    const images = files.filter((f) => f.type === FILE_TYPE.IMAGE)
-    if (images.length > 0) {
-      for (const image of images) {
-        imageTokens = estimateImageTokens(image) + imageTokens
-      }
-    }
-  }
-
-  const content = getMainTextContent(message as Message)
-  const reasoningContent = getThinkingContent(message as Message)
+  const content = messageFind.getMainTextContent(message as Message)
+  const reasoningContent = messageFind.getThinkingContent(message as Message)
   const combinedContent = [content, reasoningContent].filter((s) => s !== undefined).join(' ')
-  const effectiveImageTokens = imageTokens > 0 ? Math.max(1, imageTokens - 7) : 0
   const cacheKey = message.id
     ? `msg-usage|${message.id}|${message.updatedAt ?? message.createdAt ?? ''}|${combinedContent.length}:${hashTextFnv1a(combinedContent)}|${effectiveImageTokens}`
     : ''
@@ -217,11 +241,14 @@ export async function estimateHistoryTokens(assistant: Assistant, msgs: Message[
       continue
     }
 
-    const content = getMainTextContent(message)
-    const files = findFileBlocks(message)
+    const content = messageFind.getMainTextContent(message)
+    const files = messageFind.findFileBlocks(message)
+    const images = collectMessageImageFiles(message)
+    const effectiveImageTokens = computeEffectiveImageTokens(images)
     const filesKey = files.map((fileBlock) => `${fileBlock.file?.id ?? ''}:${fileBlock.file?.size ?? 0}`).join(',')
+    const imagesKey = images.map((image) => `${image.id ?? ''}:${image.size ?? 0}`).join(',')
     const cacheKey = message.id
-      ? `${message.id}|${message.updatedAt ?? message.createdAt ?? ''}|${content.length}:${hashTextFnv1a(content)}|${filesKey}`
+      ? `${message.id}|${message.updatedAt ?? message.createdAt ?? ''}|${content.length}:${hashTextFnv1a(content)}|${filesKey}|${imagesKey}`
       : ''
     const cached = cacheKey ? getCachedMessageTokens(cacheKey) : undefined
     if (cached !== undefined) {
@@ -231,13 +258,23 @@ export async function estimateHistoryTokens(assistant: Assistant, msgs: Message[
 
     const items = await getMessageParam(message)
     const joined = items.map((item) => item.content).join('\n')
-    const tokens = estimateTextTokens(joined)
+    const tokens = estimateTextTokens(joined) + effectiveImageTokens
     if (cacheKey) {
       setCachedMessageTokens(cacheKey, tokens)
     }
     unmeasuredTokens += tokens
   }
 
-  const promptTokens = assistant.prompt ? estimateTextTokens(assistant.prompt) : 0
+  let promptTokens = 0
+  if (assistant.prompt) {
+    const promptKey = `prompt|${assistant.prompt.length}:${hashTextFnv1a(assistant.prompt)}`
+    const cachedPrompt = getCachedMessageTokens(promptKey)
+    if (cachedPrompt !== undefined) {
+      promptTokens = cachedPrompt
+    } else {
+      promptTokens = estimateTextTokens(assistant.prompt)
+      setCachedMessageTokens(promptKey, promptTokens)
+    }
+  }
   return promptTokens + unmeasuredTokens + usageTokens
 }

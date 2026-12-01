@@ -63,7 +63,9 @@ export async function reconcilePendingBackupRestore(options?: {
   }
 
   if (committed) {
-    await settingsStore.delete(RESTORE_COMMITTED_SETTING_ID).catch(() => {})
+    await settingsStore.delete(RESTORE_COMMITTED_SETTING_ID).catch((error) => {
+      logger.warn('Failed to clear committed restore marker from IndexedDB after commit', error as Error)
+    })
     return 'committed'
   }
   return 'rolled_back'

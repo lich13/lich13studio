@@ -1,6 +1,8 @@
 import type { FileMetadata, FileType } from '@renderer/types'
 import { FILE_TYPE } from '@renderer/types'
-import { audioExts, documentExts, GB, imageExts, KB, MB, textExts, videoExts } from '@shared/config/constant'
+import { GB, KB, MB, textExts } from '@shared/config/constant'
+
+const TEXT_EXT_SET = new Set(textExts)
 
 /**
  * 从文件路径中提取目录路径。
@@ -24,19 +26,6 @@ export function getFileExtension(filePath: string): string {
     return '.' + extension
   }
   return '.'
-}
-
-/**
- * 从文件路径中移除文件扩展名。
- * @param {string} filePath 文件路径
- * @returns {string} 移除扩展名后的文件路径
- */
-export function removeFileExtension(filePath: string): string {
-  const parts = filePath.split('.')
-  if (parts.length > 1) {
-    return parts.slice(0, -1).join('.')
-  }
-  return filePath
 }
 
 /**
@@ -94,14 +83,13 @@ export async function isSupportedFile(filePath: string, supportExts: Set<string>
     }
 
     return false
-  } catch (error) {
+  } catch {
     return false
   }
 }
 
 export async function isTextFile(filePath: string): Promise<boolean> {
-  const set = new Set(textExts)
-  return isSupportedFile(filePath, set)
+  return isSupportedFile(filePath, TEXT_EXT_SET)
 }
 
 export async function filterSupportedFiles(files: FileMetadata[], supportExts: string[]): Promise<FileMetadata[]> {
@@ -113,42 +101,6 @@ export async function filterSupportedFiles(files: FileMetadata[], supportExts: s
     }))
   )
   return validationResults.filter((result) => result.isValid).map((result) => result.file)
-}
-
-const MIME_EXTENSION_MAP: Record<string, string> = {
-  'application/json': '.json',
-  'application/msword': '.doc',
-  'application/pdf': '.pdf',
-  'application/vnd.ms-excel': '.xls',
-  'application/vnd.ms-powerpoint': '.ppt',
-  'application/vnd.oasis.opendocument.presentation': '.odp',
-  'application/vnd.oasis.opendocument.spreadsheet': '.ods',
-  'application/vnd.oasis.opendocument.text': '.odt',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-  'text/csv': '.csv',
-  'text/html': '.html',
-  'text/markdown': '.md',
-  'text/plain': '.txt',
-  'text/xml': '.xml'
-}
-
-export const mime2type = (mimeStr: string): FileType => {
-  const mimeType = mimeStr.split(';')[0].trim().toLowerCase()
-  if (mimeType.startsWith('image/')) return FILE_TYPE.IMAGE
-  if (mimeType.startsWith('audio/')) return FILE_TYPE.AUDIO
-  if (mimeType.startsWith('video/')) return FILE_TYPE.VIDEO
-  if (mimeType.startsWith('text/')) return FILE_TYPE.TEXT
-  const ext = MIME_EXTENSION_MAP[mimeType]
-  if (ext) {
-    if (textExts.includes(ext)) return FILE_TYPE.TEXT
-    if (imageExts.includes(ext)) return FILE_TYPE.IMAGE
-    if (documentExts.includes(ext)) return FILE_TYPE.DOCUMENT
-    if (audioExts.includes(ext)) return FILE_TYPE.AUDIO
-    if (videoExts.includes(ext)) return FILE_TYPE.VIDEO
-  }
-  return FILE_TYPE.OTHER
 }
 
 export function parseFileTypes(str: string): FileType | null {

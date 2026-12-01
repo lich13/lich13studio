@@ -1,6 +1,6 @@
 import { ErrorBoundary } from '@renderer/components/ErrorBoundary'
 import { useAssistants } from '@renderer/hooks/useAssistant'
-import { useNavbarPosition, useSettings } from '@renderer/hooks/useSettings'
+import { useNavbarPosition, useSetting } from '@renderer/hooks/useSettings'
 import { useShortcut } from '@renderer/hooks/useShortcuts'
 import { useShowAssistants, useShowTopics } from '@renderer/hooks/useStore'
 import { useActiveTopic } from '@renderer/hooks/useTopic'
@@ -10,7 +10,6 @@ import NavigationService from '@renderer/services/NavigationService'
 import { newMessagesActions } from '@renderer/store/newMessage'
 import type { Assistant, Topic } from '@renderer/types'
 import { MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SECOND_MIN_WINDOW_WIDTH } from '@shared/config/constant'
-import { AnimatePresence, motion } from 'motion/react'
 import type { FC } from 'react'
 import { startTransition, useCallback, useEffect, useState } from 'react'
 import { useDispatch } from 'react-redux'
@@ -35,7 +34,9 @@ const HomePage: FC = () => {
     state?.assistant || _activeAssistant || assistants[0]
   )
   const { activeTopic, setActiveTopic: _setActiveTopic } = useActiveTopic(activeAssistant?.id ?? '', state?.topic)
-  const { showAssistants, showTopics, topicPosition } = useSettings()
+  const showAssistants = useSetting('showAssistants')
+  const showTopics = useSetting('showTopics')
+  const topicPosition = useSetting('topicPosition')
   const { setShowAssistants } = useShowAssistants()
   const { setShowTopics } = useShowTopics()
   const dispatch = useDispatch()
@@ -121,26 +122,19 @@ const HomePage: FC = () => {
         />
       )}
       <ContentContainer id={isLeftNavbar ? 'content-container' : undefined}>
-        <AnimatePresence initial={false}>
-          {!runtimeCapabilities.android && showAssistants && (
-            <ErrorBoundary>
-              <motion.div
-                initial={{ width: 0, opacity: 0 }}
-                animate={{ width: 'var(--assistants-width)', opacity: 1 }}
-                exit={{ width: 0, opacity: 0 }}
-                transition={{ duration: 0.3, ease: 'easeInOut' }}
-                style={{ overflow: 'hidden' }}>
-                <HomeTabs
-                  activeAssistant={activeAssistant}
-                  activeTopic={activeTopic}
-                  setActiveAssistant={setActiveAssistant}
-                  setActiveTopic={setActiveTopic}
-                  position="left"
-                />
-              </motion.div>
-            </ErrorBoundary>
-          )}
-        </AnimatePresence>
+        {!runtimeCapabilities.android && showAssistants && (
+          <ErrorBoundary>
+            <LeftTabsContainer>
+              <HomeTabs
+                activeAssistant={activeAssistant}
+                activeTopic={activeTopic}
+                setActiveAssistant={setActiveAssistant}
+                setActiveTopic={setActiveTopic}
+                position="left"
+              />
+            </LeftTabsContainer>
+          </ErrorBoundary>
+        )}
         <ErrorBoundary>
           <Chat
             assistant={activeAssistant}
@@ -175,6 +169,12 @@ const ContentContainer = styled.div`
   [navbar-position='top'] & {
     max-width: calc(var(--app-viewport-width) - 12px);
   }
+`
+
+const LeftTabsContainer = styled.div`
+  width: var(--assistants-width);
+  flex-shrink: 0;
+  overflow: hidden;
 `
 
 export default HomePage

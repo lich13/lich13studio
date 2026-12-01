@@ -59,7 +59,6 @@ import type { Message } from './newMessage'
 import type { BaseTool, HistoricalTool } from './tool'
 
 export * from './apiModels'
-export * from './apiServer'
 export * from './knowledge'
 export * from './notification'
 export * from './provider'

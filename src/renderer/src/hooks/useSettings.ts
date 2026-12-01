@@ -9,14 +9,13 @@ import {
   setLaunchToTray,
   setNavbarPosition,
   setSendMessageShortcut as _setSendMessageShortcut,
-  setTargetLanguage,
   setTheme,
   setTopicPosition,
   setTray as _setTray,
   setTrayOnClose,
   setWindowStyle
 } from '@renderer/store/settings'
-import type { SidebarIcon, ThemeMode, TranslateLanguageCode } from '@renderer/types'
+import type { SidebarIcon, ThemeMode } from '@renderer/types'
 
 const RETIRED_SIDEBAR_ICONS = new Set<SidebarIcon>(['store', 'translate', 'knowledge'])
 
@@ -37,7 +36,6 @@ export function useSettings() {
     showTopicTime: false,
     pinTopicsToTop: false,
     enableSpellCheck: false,
-    disableHardwareAcceleration: false,
     sidebarIcons,
     setSendMessageShortcut(shortcut: SendMessageShortcut) {
       dispatch(_setSendMessageShortcut(shortcut))
@@ -82,9 +80,6 @@ export function useSettings() {
     setWindowStyle(windowStyle: 'transparent' | 'opaque') {
       dispatch(setWindowStyle(windowStyle))
     },
-    setTargetLanguage(targetLanguage: TranslateLanguageCode) {
-      dispatch(setTargetLanguage(targetLanguage))
-    },
     setTopicPosition(topicPosition: 'left' | 'right') {
       dispatch(setTopicPosition(topicPosition))
     },
@@ -94,8 +89,12 @@ export function useSettings() {
   }
 }
 
+export function useSetting<K extends keyof SettingsState>(key: K): SettingsState[K] {
+  return useAppSelector((state) => state.settings[key])
+}
+
 export function useMessageStyle() {
-  const { messageStyle } = useSettings()
+  const messageStyle = useSetting('messageStyle')
   const isBubbleStyle = messageStyle === 'bubble'
 
   return {

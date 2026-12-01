@@ -13,7 +13,7 @@ import db from '@renderer/databases'
 import { useAssistant } from '@renderer/hooks/useAssistant'
 import { useInputText } from '@renderer/hooks/useInputText'
 import { useMessageOperations, useTopicResponding } from '@renderer/hooks/useMessageOperations'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useShortcut } from '@renderer/hooks/useShortcuts'
 import { useTextareaResize } from '@renderer/hooks/useTextareaResize'
 import { useTimer } from '@renderer/hooks/useTimer'
@@ -28,6 +28,7 @@ import { CacheService } from '@renderer/services/CacheService'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
 import FileManager from '@renderer/services/FileManager'
 import { checkRateLimit, getUserMessage } from '@renderer/services/MessagesService'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { estimateTextTokens as estimateTxtTokens, estimateUserPromptUsage } from '@renderer/services/TokenService'
 import { useAppDispatch, useAppSelector } from '@renderer/store'
 import { sendMessage as _sendMessage } from '@renderer/store/thunk/messageThunk'
@@ -134,32 +135,24 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
   const activeTopicIdRef = useRef(topic.id)
   activeTopicIdRef.current = topic.id
   const prevTopicIdRef = useRef(topic.id)
-  const isProgrammaticTextSyncRef = useRef(false)
   const topicEditRevisionsRef = useRef(new Map<string, number>())
   const inFlightSendTopicsRef = useRef(new Set<string>())
 
-  const { text, setText } = useInputText({
-    initialValue: CacheService.get<string>(getDraftCacheKey(topic.id)) ?? '',
-    onChange: (value) => {
-      if (isProgrammaticTextSyncRef.current) {
-        return
-      }
-      const currentTopicId = activeTopicIdRef.current
-      topicEditRevisionsRef.current.set(currentTopicId, (topicEditRevisionsRef.current.get(currentTopicId) ?? 0) + 1)
-      CacheService.set(getDraftCacheKey(currentTopicId), value, DRAFT_CACHE_TTL)
-    }
+  const { text, setText: setRawText } = useInputText({
+    initialValue: CacheService.get<string>(getDraftCacheKey(topic.id)) ?? ''
   })
 
-  const syncTextWithoutUserEdit = useCallback(
-    (nextValue: string) => {
-      isProgrammaticTextSyncRef.current = true
-      try {
-        setText(nextValue)
-      } finally {
-        isProgrammaticTextSyncRef.current = false
-      }
+  const handleUserTextChange = useCallback(
+    (updater: string | ((prev: string) => string)) => {
+      setRawText((prev) => {
+        const nextValue = typeof updater === 'function' ? updater(prev) : updater
+        const currentTopicId = activeTopicIdRef.current
+        topicEditRevisionsRef.current.set(currentTopicId, (topicEditRevisionsRef.current.get(currentTopicId) ?? 0) + 1)
+        CacheService.set(getDraftCacheKey(currentTopicId), nextValue, DRAFT_CACHE_TTL)
+        return nextValue
+      })
     },
-    [setText]
+    [setRawText]
   )
 
   useEffect(() => {
@@ -168,9 +161,9 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
     }
     prevTopicIdRef.current = topic.id
     const nextDraft = CacheService.get<string>(getDraftCacheKey(topic.id)) ?? ''
-    syncTextWithoutUserEdit(nextDraft)
+    setRawText(nextDraft)
     setFiles([])
-  }, [topic.id, syncTextWithoutUserEdit, setFiles])
+  }, [topic.id, setRawText, setFiles])
   const {
     textareaRef,
     resize: resizeTextArea,
@@ -185,8 +178,11 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
   })
 
   const { assistant, addTopic, model, setModel, updateAssistant } = useAssistant(initialAssistant.id)
-  const { sendMessageShortcut, showInputEstimatedTokens, enableQuickPanelTriggers } = useSettings()
-  const [estimateTokenCount, setEstimateTokenCount] = useState(0)
+  const sendMessageShortcut = useSetting('sendMessageShortcut')
+  const showInputEstimatedTokens = useSetting('showInputEstimatedTokens')
+  const enableQuickPanelTriggers = useSetting('enableQuickPanelTriggers')
+  const [historyTokenCount, setHistoryTokenCount] = useState(0)
+  const [inputTokenCount, setInputTokenCount] = useState(0)
   const [contextCount, setContextCount] = useState({ current: 0, max: 0 })
 
   const { t } = useTranslation()
@@ -275,7 +271,7 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
       window.toast.warning(t('platform.select_model'))
       return
     }
-    if (checkRateLimit(assistant)) {
+    if (checkRateLimit(assistant, topic.id)) {
       return
     }
 
@@ -320,12 +316,15 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
       }
       if (activeTopicIdRef.current === sendingTopicId) {
         if (draftUnmodifiedSinceSend) {
-          syncTextWithoutUserEdit('')
+          setRawText('')
           setTimeoutTimer('sendMessage_2', () => resizeTextArea(), 0)
         }
         setFiles((currentFiles) => currentFiles.filter((file) => !sendingFileIds.has(file.id)))
-        // Restore focus to textarea after sending to maintain IME state (fcitx5 issue)
-        focusTextarea()
+        // Restore focus to textarea after sending on desktop to maintain IME state (fcitx5 issue),
+        // but avoid involuntarily reopening the Android soft keyboard.
+        if (!runtimeCapabilities.android) {
+          focusTextarea()
+        }
       }
     } catch (error) {
       logger.warn('Failed to send message:', error as Error)
@@ -340,7 +339,7 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
     mentionedModels,
     files,
     dispatch,
-    syncTextWithoutUserEdit,
+    setRawText,
     setFiles,
     setTimeoutTimer,
     resizeTextArea,
@@ -349,16 +348,16 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
   ])
 
   const tokenCountProps = useMemo(() => {
-    if (!config.showTokenCount || estimateTokenCount === undefined || !showInputEstimatedTokens) {
+    if (!config.showTokenCount || !showInputEstimatedTokens) {
       return undefined
     }
 
     return {
-      estimateTokenCount,
-      inputTokenCount: estimateTokenCount,
+      estimateTokenCount: historyTokenCount + inputTokenCount,
+      inputTokenCount,
       contextCount
     }
-  }, [config.showTokenCount, contextCount, estimateTokenCount, showInputEstimatedTokens])
+  }, [config.showTokenCount, contextCount, historyTokenCount, inputTokenCount, showInputEstimatedTokens])
 
   const onPause = useCallback(async () => {
     await pauseMessages()
@@ -371,7 +370,9 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
     }
 
     void EventEmitter.emit(EVENT_NAMES.CLEAR_MESSAGES, topic)
-    focusTextarea()
+    if (!runtimeCapabilities.android) {
+      focusTextarea()
+    }
   }, [focusTextarea, loading, onPause, topic])
 
   const onNewContext = useCallback(() => {
@@ -419,10 +420,10 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
       addNewTopic,
       clearTopic,
       onNewContext,
-      onTextChange: setText,
+      onTextChange: handleUserTextChange,
       toggleExpanded: handleToggleExpanded
     }
-  }, [resizeTextArea, addNewTopic, clearTopic, onNewContext, setText, handleToggleExpanded, actionsRef])
+  }, [resizeTextArea, addNewTopic, clearTopic, onNewContext, handleUserTextChange, handleToggleExpanded, actionsRef])
 
   useShortcut(
     'new_topic',
@@ -440,17 +441,18 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
   })
 
   useEffect(() => {
-    const _setEstimateTokenCount = debounce(setEstimateTokenCount, 100, { leading: false, trailing: true })
+    const _setHistoryTokenCount = debounce(setHistoryTokenCount, 100, { leading: false, trailing: true })
     const unsubscribes = [
       EventEmitter.on(EVENT_NAMES.FOCUS_CHAT_INPUT, focusTextarea),
       EventEmitter.on(EVENT_NAMES.ESTIMATED_TOKEN_COUNT, ({ tokensCount, contextCount }) => {
-        _setEstimateTokenCount(tokensCount)
+        _setHistoryTokenCount(tokensCount)
         setContextCount({ current: contextCount.current, max: contextCount.max })
       }),
-      ...[EventEmitter.on(EVENT_NAMES.ADD_NEW_TOPIC, addNewTopic)]
+      EventEmitter.on(EVENT_NAMES.ADD_NEW_TOPIC, addNewTopic)
     ]
 
     return () => {
+      _setHistoryTokenCount.cancel()
       unsubscribes.forEach((unsubscribe) => unsubscribe())
     }
   }, [addNewTopic, focusTextarea])
@@ -486,7 +488,7 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
     }
     const debouncedEstimate = debounce((value: string) => {
       const count = estimateTxtTokens(value) || 0
-      setEstimateTokenCount(count)
+      setInputTokenCount(count)
     }, 500)
 
     debouncedEstimate(text)
@@ -494,6 +496,7 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
   }, [showInputEstimatedTokens, text])
 
   useEffect(() => {
+    if (runtimeCapabilities.android) return
     if (!document.querySelector('.topview-fullscreen-container')) {
       focusTextarea()
     }
@@ -550,7 +553,7 @@ const InputbarInner: FC<InputbarInnerProps> = ({ assistant: initialAssistant, se
       scope={scope}
       placeholder={placeholderText}
       text={text}
-      onTextChange={setText}
+      onTextChange={handleUserTextChange}
       textareaRef={textareaRef}
       height={customHeight}
       onHeightChange={setCustomHeight}

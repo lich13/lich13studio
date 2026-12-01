@@ -20,21 +20,6 @@ import { getFancyProviderName } from '@renderer/utils/naming'
 
 export { DEFAULT_ASSISTANT_SETTINGS, getDefaultAssistant, getDefaultTopic }
 
-/**
- * Gets the CURRENT SETTINGS of the default assistant.
- *
- * **Important**: This returns the actual current settings of the default assistant (user-configured),
- * NOT the DEFAULT_ASSISTANT_SETTINGS template. The settings may have been modified by the user
- * from their initial default values.
- *
- * To get the template of default values, use DEFAULT_ASSISTANT_SETTINGS directly.
- *
- * @returns Current settings of the default assistant from store state
- */
-export function getDefaultAssistantSettings() {
-  return store.getState().assistants.defaultAssistant.settings
-}
-
 export function getDefaultProvider() {
   return getProviderByModel(getDefaultModel())
 }
@@ -49,7 +34,7 @@ const EMPTY_PROVIDER: Provider = {
   enabled: false
 }
 
-export const EMPTY_MODEL: Model = { id: '', name: '', provider: '', group: '' }
+const EMPTY_MODEL: Model = { id: '', name: '', provider: '', group: '' }
 
 function currentModelReference(model?: Model): Model | undefined {
   return (

@@ -1,15 +1,13 @@
 import ModelAvatar from '@renderer/components/Avatar/ModelAvatar'
 import { HStack } from '@renderer/components/Layout'
 import Scrollbar from '@renderer/components/Scrollbar'
-import { useSettings } from '@renderer/hooks/useSettings'
+import { useSetting } from '@renderer/hooks/useSettings'
 import { useAppDispatch } from '@renderer/store'
 import { setFoldDisplayMode } from '@renderer/store/settings'
 import type { Model } from '@renderer/types'
 import { AssistantMessageStatus, type Message } from '@renderer/types/newMessage'
-import { lightbulbSoftVariants } from '@renderer/utils/motionVariants'
 import { Avatar, Segmented as AntdSegmented, Tooltip } from 'antd'
 import { Maximize2, Minimize2 } from 'lucide-react'
-import { motion } from 'motion/react'
 import type { FC } from 'react'
 import { memo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -26,7 +24,7 @@ type DisplayMode = 'compact' | 'expanded'
 const MessageGroupModelList: FC<MessageGroupModelListProps> = ({ messages, selectMessageId, setSelectedMessage }) => {
   const dispatch = useAppDispatch()
   const { t } = useTranslation()
-  const { foldDisplayMode } = useSettings()
+  const foldDisplayMode = useSetting('foldDisplayMode')
   const isCompact = foldDisplayMode === 'compact'
 
   const isMessageProcessing = useCallback((message: Message) => {
@@ -51,9 +49,9 @@ const MessageGroupModelList: FC<MessageGroupModelListProps> = ({ messages, selec
               onClick={() => {
                 setSelectedMessage(message)
               }}>
-              <motion.span variants={lightbulbSoftVariants} animate={isProcessing ? 'active' : 'idle'} initial="idle">
+              <span className={isProcessing ? 'animation-lightbulb-soft-active' : undefined}>
                 <ModelAvatar model={message.model as Model} size={22} />
-              </motion.span>
+              </span>
             </AvatarWrapper>
           </Tooltip>
         )
@@ -80,7 +78,12 @@ const MessageGroupModelList: FC<MessageGroupModelListProps> = ({ messages, selec
         mouseEnterDelay={0.5}
         mouseLeaveDelay={0}>
         <DisplayModeToggle
-          displayMode={foldDisplayMode}
+          $displayMode={foldDisplayMode}
+          aria-label={
+            isCompact
+              ? t('message.message.multi_model_style.fold.expand')
+              : t('message.message.multi_model_style.fold.compress')
+          }
           onClick={() => dispatch(setFoldDisplayMode(isCompact ? 'expanded' : 'compact'))}>
           {isCompact ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
         </DisplayModeToggle>
@@ -116,9 +119,14 @@ const Container = styled(HStack)`
   margin-left: 4px;
 `
 
-const DisplayModeToggle = styled.div<{ displayMode: DisplayMode }>`
+const DisplayModeToggle = styled.button.attrs({ type: 'button' })<{ $displayMode: DisplayMode }>`
   display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
+  border: none;
+  background: transparent;
+  color: inherit;
   padding: 2px 6px 3px 6px;
   border-radius: 4px;
   width: 26px;

@@ -5,20 +5,17 @@ import {
   type EntityState,
   type PayloadAction
 } from '@reduxjs/toolkit'
-import type { TodoWriteToolInput } from '@renderer/pages/home/Messages/Tools/MessageAgentTools/types'
 import type {
   AISDKWebSearchResult,
   AnthropicWebSearchResultBlock,
-  BaseTool,
   Citation,
   GroundingMetadata,
-  NormalToolResponse,
   OpenAIResponseUrlCitation,
   OpenAIUrlCitationAnnotation,
   WebSearchProviderResponse
 } from '@renderer/types'
 import { WEB_SEARCH_SOURCE } from '@renderer/types'
-import type { CitationMessageBlock, MessageBlock, ToolMessageBlock } from '@renderer/types/newMessage'
+import type { CitationMessageBlock, MessageBlock } from '@renderer/types/newMessage'
 import { MessageBlockType } from '@renderer/types/newMessage'
 
 import type { RootState } from './index'
@@ -98,6 +95,17 @@ const selectBlockEntityById = (state: RootState, blockId: string | undefined): M
 
   // Convert back to full MessageBlock type
   return entity
+}
+
+const safeUrlHostname = (rawUrl: unknown): string => {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return ''
+  }
+  try {
+    return new URL(rawUrl).hostname || rawUrl
+  } catch {
+    return rawUrl
+  }
 }
 
 // --- Centralized Citation Formatting Logic ---
@@ -182,13 +190,16 @@ export const formatCitationsFromBlock = (block: CitationMessageBlock | undefined
         break
       case WEB_SEARCH_SOURCE.PERPLEXITY: {
         formattedCitations =
-          (block.response.results as any[])?.map((result, index) => ({
-            number: index + 1,
-            url: result.url || result, // 兼容旧数据
-            title: result.title || new URL(result).hostname, // 兼容旧数据
-            showFavicon: true,
-            type: 'websearch'
-          })) || []
+          (block.response.results as any[])?.map((result, index) => {
+            const url = typeof result === 'string' ? result : result?.url || ''
+            return {
+              number: index + 1,
+              url, // 兼容旧数据
+              title: (typeof result === 'object' && result?.title) || safeUrlHostname(url), // 兼容旧数据
+              showFavicon: true,
+              type: 'websearch'
+            }
+          }) || []
         break
       }
       case WEB_SEARCH_SOURCE.GROK:
@@ -270,7 +281,7 @@ export const formatCitationsFromBlock = (block: CitationMessageBlock | undefined
           (block.response?.results as AISDKWebSearchResult[])?.map((result, index) => ({
             number: index + 1,
             url: result.url,
-            title: result.title || new URL(result.url).hostname,
+            title: result.title || safeUrlHostname(result.url),
             showFavicon: true,
             type: 'websearch',
             providerMetadata: result?.providerMetadata
@@ -351,27 +362,6 @@ const selectMemoizedFormattedCitations = createSelector([selectBlockEntityById],
 export const selectFormattedCitationsByBlockId = (state: RootState, blockId: string | undefined): Citation[] => {
   if (!blockId) return EMPTY_CITATIONS
   return selectMemoizedFormattedCitations(state, blockId)
-}
-
-// --- Active TodoWrite Block Selector ---
-export interface TodoWriteNormalToolResponse extends Omit<NormalToolResponse, 'tool' | 'arguments'> {
-  tool: BaseTool & { name: 'TodoWrite' }
-  arguments: TodoWriteToolInput
-}
-
-export interface TodoWriteToolMessageBlock extends Omit<ToolMessageBlock, 'metadata'> {
-  metadata: NonNullable<ToolMessageBlock['metadata']> & {
-    rawMcpToolResponse: TodoWriteNormalToolResponse
-  }
-}
-
-export const isTodoWriteBlock = (block: MessageBlock | undefined): block is TodoWriteToolMessageBlock => {
-  if (!block || block.type !== MessageBlockType.TOOL) return false
-  const toolResponse = block.metadata?.rawMcpToolResponse
-  if (toolResponse?.tool?.name !== 'TodoWrite') return false
-  const args = toolResponse.arguments
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return false
-  return Array.isArray(args.todos)
 }
 
 type MessageBlocksSlicePublic = {

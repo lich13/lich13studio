@@ -14,7 +14,7 @@ interface Props {
 }
 
 const ConfirmDialog: FC<Props> = ({ x, y, message, onConfirm, onCancel }) => {
-  useMobileBack(true, onCancel)
+  useMobileBack(true, onCancel, 'confirm-dialog')
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

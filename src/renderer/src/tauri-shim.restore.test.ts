@@ -398,4 +398,213 @@ describe('Tauri portable backup restore', () => {
       createElementSpy.mockRestore()
     }
   })
+
+  it('persists pasted temp files to managed attachments with unique IDs via createTempFile -> write -> get', async () => {
+    mocks.invoke.mockImplementation(
+      async (command: string, _body?: unknown, options?: { headers?: Record<string, string> }) => {
+        if (command === 'persist_attachment') {
+          const fileName = decodeURIComponent(options?.headers?.['x-file-name'] || '')
+          return `/app/Data/Files/${fileName}`
+        }
+        return undefined
+      }
+    )
+
+    const temp1 = await (window as any).api.file.createTempFile('pasted_text.txt')
+    const temp2 = await (window as any).api.file.createTempFile('pasted_text.txt')
+    expect(temp1).toMatch(/^memory:\/\/tmp-/)
+    expect(temp2).toMatch(/^memory:\/\/tmp-/)
+    expect(temp1).not.toBe(temp2)
+
+    await (window as any).api.file.write(temp1, new TextEncoder().encode('first long paste'))
+    await (window as any).api.file.write(temp2, new TextEncoder().encode('second long paste'))
+
+    const meta1 = await (window as any).api.file.get(temp1)
+    const meta2 = await (window as any).api.file.get(temp2)
+    expect(meta1.id).not.toBe('temp')
+    expect(meta2.id).not.toBe('temp')
+    expect(meta1.id).not.toBe(meta2.id)
+    expect(meta1.path).toContain('/app/Data/Files/')
+    expect(meta2.path).toContain('/app/Data/Files/')
+  })
+
+  it('returns empty path from getPathForFile for unnamed clipboard images without persisting orphan files', async () => {
+    mocks.invoke.mockClear()
+    const unnamedImage = new File([new Uint8Array([137, 80, 78, 71])], '', { type: 'image/png' })
+    const extensionlessImage = new File([new Uint8Array([137, 80, 78, 71])], 'clipboard', { type: 'image/png' })
+
+    expect((window as any).api.file.getPathForFile(unnamedImage)).toBe('')
+    expect((window as any).api.file.getPathForFile(extensionlessImage)).toBe('')
+    await Promise.resolve()
+    expect(mocks.invoke).not.toHaveBeenCalledWith('persist_attachment', expect.anything(), expect.anything())
+  })
+
+  it('enforces the 512 MiB cap for inline .bak/.json file picks and streaming gzip decompression', async () => {
+    const MAX_BYTES = 512 * 1024 * 1024
+
+    // 1. Oversized .bak/.json pick rejects BEFORE calling file.arrayBuffer()
+    const originalCreateElement = document.createElement.bind(document)
+    const arrayBufferSpy = vi.fn(async () => new ArrayBuffer(0))
+    const sliceSpy = vi.fn((start?: number, end?: number) => ({
+      arrayBuffer: async () => {
+        const fakeBuf = new ArrayBuffer(4)
+        Object.defineProperty(fakeBuf, 'byteLength', { value: (end ?? 0) - (start ?? 0) })
+        return fakeBuf
+      }
+    }))
+    let selectedFile: any = {
+      name: 'oversized.bak',
+      type: 'application/octet-stream',
+      size: MAX_BYTES + 1,
+      arrayBuffer: arrayBufferSpy
+    }
+    const createElementSpy = vi.spyOn(document, 'createElement').mockImplementation(((tagName: string) => {
+      const el = originalCreateElement(tagName)
+      if (tagName.toLowerCase() === 'input') {
+        Object.defineProperty(el, 'click', {
+          configurable: true,
+          value: () => {
+            Object.defineProperty(el, 'files', { configurable: true, value: [selectedFile] })
+            void (el as HTMLInputElement).onchange?.(new Event('change') as any)
+          }
+        })
+      }
+      return el
+    }) as typeof document.createElement)
+
+    try {
+      await expect(
+        (window as any).api.file.open({
+          filters: [{ name: 'Backup', extensions: ['bak', 'zip', 'json', 'lich13backup'] }]
+        })
+      ).rejects.toThrow(/512 MiB/)
+      expect(arrayBufferSpy).not.toHaveBeenCalled()
+
+      // 1b. Under-reported file.size = 0 (virtual SAF provider) bounds read via file.slice(0, MAX_BYTES + 1)
+      selectedFile = {
+        name: 'virtual-huge.bak',
+        type: 'application/octet-stream',
+        size: 0,
+        slice: sliceSpy,
+        arrayBuffer: arrayBufferSpy
+      }
+      await expect(
+        (window as any).api.file.open({
+          filters: [{ name: 'Backup', extensions: ['bak', 'zip', 'json', 'lich13backup'] }]
+        })
+      ).rejects.toThrow(/512 MiB/)
+      expect(sliceSpy).toHaveBeenCalledWith(0, MAX_BYTES + 1)
+      expect(arrayBufferSpy).not.toHaveBeenCalled()
+    } finally {
+      createElementSpy.mockRestore()
+    }
+
+    // 2. Oversized plain Uint8Array rejects immediately without decoding
+    const fakeLargePlain = new Uint8Array(4)
+    Object.defineProperty(fakeLargePlain, 'byteLength', { value: MAX_BYTES + 1 })
+    await expect((window as any).api.zip.decompress(fakeLargePlain)).rejects.toThrow(/512 MiB/)
+
+    // 3. Valid real gzip payload roundtrips cleanly via streaming DecompressionStream
+    if (typeof CompressionStream === 'function' && typeof DecompressionStream === 'function') {
+      const expectedJson = JSON.stringify({
+        version: 5,
+        localStorage: { 'persist:cherry-studio': '{"title":"中文备份🚀"}' },
+        indexedDB: {}
+      })
+      const compressedStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(expectedJson))
+          controller.close()
+        }
+      }).pipeThrough(new CompressionStream('gzip'))
+      const reader = compressedStream.getReader()
+      const parts: Uint8Array[] = []
+      let total = 0
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        parts.push(value)
+        total += value.byteLength
+      }
+      const padded = new Uint8Array(total + 8)
+      let offset = 4
+      for (const part of parts) {
+        padded.set(part, offset)
+        offset += part.byteLength
+      }
+      const gzipBytes = padded.subarray(4, 4 + total)
+      await expect((window as any).api.zip.decompress(gzipBytes)).resolves.toBe(expectedJson)
+      // Corrupt gzip bytes reject cleanly
+      await expect((window as any).api.zip.decompress(new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xff]))).rejects.toThrow()
+    }
+
+    // 4. Oversized gzip stream (gzip bomb) cancels reader and rejects as soon as decompressed bytes exceed 512 MiB
+    const oneMiBChunk = new Uint8Array(1024 * 1024)
+    oneMiBChunk.fill(0x61) // 'a'
+    let emittedChunks = 0
+    let cancelledReason: unknown = null
+    const OrigDecompressionStream = globalThis.DecompressionStream
+    vi.stubGlobal(
+      'DecompressionStream',
+      class FakeDecompressionStream {
+        readable: ReadableStream<Uint8Array>
+        writable: WritableStream<Uint8Array>
+
+        constructor() {
+          this.writable = new WritableStream({
+            write() {}
+          })
+          this.readable = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              emittedChunks += 1
+              controller.enqueue(oneMiBChunk)
+            },
+            cancel(reason) {
+              cancelledReason = reason
+            }
+          })
+        }
+      }
+    )
+
+    try {
+      const fakeGzipHeader = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00])
+      await expect((window as any).api.zip.decompress(fakeGzipHeader)).rejects.toThrow(/512 MiB/)
+      // Stopped at chunk 513 (first chunk pushing cumulative bytes > 512 MiB) instead of looping unboundedly
+      expect(emittedChunks).toBeLessThanOrEqual(514)
+      expect(cancelledReason).toBeTruthy()
+    } finally {
+      vi.stubGlobal('DecompressionStream', OrigDecompressionStream)
+    }
+  })
+
+  it('forwards clamped maxUploadAttempts to Rust webdav_backup without reusing stale preparedPayload', async () => {
+    ;(indexedDB as any).open = vi.fn(() => {
+      const req: any = { onerror: null, onupgradeneeded: null, onsuccess: null, result: null }
+      queueMicrotask(() => {
+        req.result = { objectStoreNames: [], close: vi.fn() }
+        req.onsuccess?.()
+      })
+      return req
+    })
+    mocks.invoke.mockResolvedValueOnce('https://dav.example.invalid/backup.zip')
+
+    await expect(
+      (window as any).api.backup.backupToWebdav({
+        webdavHost: 'https://dav.example.invalid',
+        webdavPath: '/dav',
+        fileName: 'backup.zip',
+        maxUploadAttempts: 9,
+        preparedPayload: '{"stale":true}'
+      })
+    ).resolves.toBe(true)
+
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      'webdav_backup',
+      expect.objectContaining({
+        maxUploadAttempts: 4,
+        payload: expect.not.stringContaining('"stale":true')
+      })
+    )
+  })
 })

@@ -1,19 +1,16 @@
 import { loggerService } from '@logger'
 import { isMac } from '@renderer/config/constant'
-import { isLocalAi } from '@renderer/config/env'
 import { useTheme } from '@renderer/context/ThemeProvider'
 import db from '@renderer/databases'
 import i18n, { setDayjsLocale } from '@renderer/i18n'
 import { notifyLatestReleaseIfAvailable } from '@renderer/services/appUpdateNotification'
 import { handleSaveData, useAppDispatch } from '@renderer/store'
-import { setAvatar, setFilesPath, setResourcesPath } from '@renderer/store/runtime'
+import { setAvatar, setFilesPath } from '@renderer/store/runtime'
 import { runAsyncFunction } from '@renderer/utils'
 import { checkDataLimit } from '@renderer/utils/dataLimit'
-import { useLiveQuery } from 'dexie-react-hooks'
 import { useEffect } from 'react'
 
 import { getMainProcessSettingUpdates } from './settingsSync'
-import { useDefaultModel } from './useAssistant'
 import useFullScreenNotice from './useFullScreenNotice'
 import { useSettings } from './useSettings'
 
@@ -22,8 +19,6 @@ const logger = loggerService.withContext('useAppInit')
 export function useAppInit() {
   const dispatch = useAppDispatch()
   const { language, windowStyle, autoCheckUpdate, launchToTray, tray, trayOnClose } = useSettings()
-  const { setDefaultModel, setQuickModel, setTranslateModel } = useDefaultModel()
-  const avatar = useLiveQuery(() => db.settings.get('image://avatar'))
   const { theme } = useTheme()
 
   useEffect(() => {
@@ -53,8 +48,21 @@ export function useAppInit() {
   }, [launchToTray, tray, trayOnClose])
 
   useEffect(() => {
-    avatar?.value && dispatch(setAvatar(avatar.value))
-  }, [avatar, dispatch])
+    let cancelled = false
+    void db.settings
+      .get('image://avatar')
+      .then((avatar) => {
+        if (!cancelled && avatar?.value) {
+          dispatch(setAvatar(avatar.value))
+        }
+      })
+      .catch((error) => {
+        logger.warn('Failed to load avatar from db.settings', error as Error)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [dispatch])
 
   useEffect(() => {
     if (!autoCheckUpdate || !window.__LICH13_TAURI_SHIM__) {
@@ -83,20 +91,9 @@ export function useAppInit() {
   }, [windowStyle, theme])
 
   useEffect(() => {
-    if (isLocalAi) {
-      const model = JSON.parse(import.meta.env.VITE_RENDERER_INTEGRATED_MODEL)
-      setDefaultModel(model)
-      setQuickModel(model)
-      setTranslateModel(model)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  useEffect(() => {
     // set files path
     void window.api.getAppInfo().then((info) => {
       dispatch(setFilesPath(info.filesPath))
-      dispatch(setResourcesPath(info.resourcesPath))
     })
   }, [dispatch])
 

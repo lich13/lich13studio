@@ -2,6 +2,7 @@ import { HStack } from '@renderer/components/Layout'
 import { TopView } from '@renderer/components/TopView'
 import { useAssistant } from '@renderer/hooks/useAssistant'
 import { useAssistantPreset } from '@renderer/hooks/useAssistantPresets'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { Assistant } from '@renderer/types'
 import { Menu, Modal } from 'antd'
 import { useState } from 'react'
@@ -65,6 +66,8 @@ const AssistantSettingPopupContainer: React.FC<Props> = ({ resolve, tab, ...prop
     }
   ].filter(Boolean) as { key: string; label: string }[]
 
+  const isMobile = runtimeCapabilities.android
+
   return (
     <StyledModal
       open={open}
@@ -85,41 +88,118 @@ const AssistantSettingPopupContainer: React.FC<Props> = ({ resolve, tab, ...prop
           padding: 0
         }
       }}
-      width="min(900px, 70vw)"
-      height="80vh"
-      centered>
-      <HStack>
-        <LeftMenu>
-          <StyledMenu
-            defaultSelectedKeys={[tab || 'model']}
-            mode="vertical"
-            items={items}
-            onSelect={({ key }) => setMenu(key as AssistantSettingPopupTab)}
-          />
-        </LeftMenu>
-        <Settings>
-          {menu === 'model' && (
-            <AssistantModelSettings
-              assistant={assistant}
-              updateAssistant={updateAssistant}
-              updateAssistantSettings={updateAssistantSettings}
+      width={isMobile ? '100vw' : 'min(900px, 70vw)'}
+      height={isMobile ? undefined : '80vh'}
+      centered={!isMobile}>
+      {isMobile ? (
+        <MobileBody>
+          <MobileTabBar role="tablist">
+            {items.map((item) => (
+              <MobileTabButton
+                key={item.key}
+                type="button"
+                role="tab"
+                aria-selected={menu === item.key}
+                $active={menu === item.key}
+                onClick={() => setMenu(item.key as AssistantSettingPopupTab)}>
+                {item.label}
+              </MobileTabButton>
+            ))}
+          </MobileTabBar>
+          <MobileSettingsContent>
+            {menu === 'model' && (
+              <AssistantModelSettings
+                assistant={assistant}
+                updateAssistant={updateAssistant}
+                updateAssistantSettings={updateAssistantSettings}
+              />
+            )}
+            {menu === 'prompt' && (
+              <AssistantPromptSettings
+                assistant={assistant}
+                updateAssistant={updateAssistant}
+                updateAssistantSettings={updateAssistantSettings}
+              />
+            )}
+            {menu === 'regular_phrases' && (
+              <AssistantRegularPromptsSettings assistant={assistant} updateAssistant={updateAssistant} />
+            )}
+          </MobileSettingsContent>
+        </MobileBody>
+      ) : (
+        <HStack>
+          <LeftMenu>
+            <StyledMenu
+              defaultSelectedKeys={[tab || 'model']}
+              mode="vertical"
+              items={items}
+              onSelect={({ key }) => setMenu(key as AssistantSettingPopupTab)}
             />
-          )}
-          {menu === 'prompt' && (
-            <AssistantPromptSettings
-              assistant={assistant}
-              updateAssistant={updateAssistant}
-              updateAssistantSettings={updateAssistantSettings}
-            />
-          )}
-          {menu === 'regular_phrases' && (
-            <AssistantRegularPromptsSettings assistant={assistant} updateAssistant={updateAssistant} />
-          )}
-        </Settings>
-      </HStack>
+          </LeftMenu>
+          <Settings>
+            {menu === 'model' && (
+              <AssistantModelSettings
+                assistant={assistant}
+                updateAssistant={updateAssistant}
+                updateAssistantSettings={updateAssistantSettings}
+              />
+            )}
+            {menu === 'prompt' && (
+              <AssistantPromptSettings
+                assistant={assistant}
+                updateAssistant={updateAssistant}
+                updateAssistantSettings={updateAssistantSettings}
+              />
+            )}
+            {menu === 'regular_phrases' && (
+              <AssistantRegularPromptsSettings assistant={assistant} updateAssistant={updateAssistant} />
+            )}
+          </Settings>
+        </HStack>
+      )}
     </StyledModal>
   )
 }
+
+const MobileBody = styled.div`
+  display: flex;
+  flex-direction: column;
+  height: calc(var(--mobile-viewport-height, 100vh) - 56px);
+  min-height: 0;
+`
+
+const MobileTabBar = styled.div`
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 0.5px solid var(--color-border);
+  overflow-x: auto;
+  flex-shrink: 0;
+`
+
+const MobileTabButton = styled.button<{ $active: boolean }>`
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 18px;
+  border: 1px solid ${(props) => (props.$active ? 'var(--color-primary)' : 'var(--color-border)')};
+  background: ${(props) => (props.$active ? 'var(--color-primary)' : 'var(--color-background-soft)')};
+  color: ${(props) => (props.$active ? '#ffffff' : 'var(--color-text-2)')};
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+`
+
+const MobileSettingsContent = styled.div`
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px 20px;
+`
 
 const LeftMenu = styled.div`
   height: calc(80vh - 20px);

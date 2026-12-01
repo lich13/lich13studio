@@ -20,9 +20,46 @@ function summarizeFileForLog(file: Partial<FileMetadata> | null | undefined) {
 
 class FileManager {
   private static uploadingFileIds = new Set<string>()
+  private static previewUrlCache = new Map<string, { url: string; refCount: number }>()
+  private static previewUrlPending = new Map<string, Promise<string>>()
 
   static async selectFiles(options?: OpenDialogOptions): Promise<FileMetadata[] | null> {
     return await window.api.file.select(options)
+  }
+
+  private static async upsertFilesInTx(files: FileMetadata[]): Promise<FileMetadata[]> {
+    if (files.length === 0) return []
+    const results: FileMetadata[] = []
+    await db.transaction('rw', db.files, async () => {
+      const uniqueIds = Array.from(new Set(files.map((file) => file.id)))
+      const existingRecords = await db.files.bulkGet(uniqueIds)
+      const recordMap = new Map<string, FileMetadata>()
+      uniqueIds.forEach((id, index) => {
+        const rec = existingRecords[index]
+        if (rec) recordMap.set(id, { ...rec })
+      })
+
+      const toWrite = new Map<string, FileMetadata>()
+      for (const file of files) {
+        const existing = recordMap.get(file.id)
+        if (existing) {
+          const updated: FileMetadata = { ...existing, count: (existing.count || 0) + 1 }
+          recordMap.set(file.id, updated)
+          toWrite.set(file.id, updated)
+          results.push(updated)
+        } else {
+          const created: FileMetadata = { ...file }
+          recordMap.set(file.id, created)
+          toWrite.set(file.id, created)
+          results.push(created)
+        }
+      }
+
+      if (toWrite.size > 0) {
+        await db.files.bulkPut(Array.from(toWrite.values()))
+      }
+    })
+    return results
   }
 
   static async addFile(file: FileMetadata): Promise<FileMetadata> {
@@ -39,7 +76,10 @@ class FileManager {
   }
 
   static async addFiles(files: FileMetadata[]): Promise<FileMetadata[]> {
-    return Promise.all(files.map((file) => this.addFile(file)))
+    if (files.length <= 1) {
+      return Promise.all(files.map((file) => this.addFile(file)))
+    }
+    return this.upsertFilesInTx(files)
   }
 
   static async readBase64File(file: FileMetadata): Promise<string> {
@@ -82,7 +122,35 @@ class FileManager {
   }
 
   static async uploadFiles(files: FileMetadata[]): Promise<FileMetadata[]> {
-    return Promise.all(files.map((file) => this.uploadFile(file)))
+    if (files.length <= 1) {
+      return Promise.all(files.map((file) => this.uploadFile(file)))
+    }
+    const trackedIds = new Set<string>()
+    for (const file of files) {
+      if (file?.id) {
+        trackedIds.add(file.id)
+        this.uploadingFileIds.add(file.id)
+      }
+    }
+    try {
+      const uploadedFiles = await Promise.all(
+        files.map(async (file) => {
+          logger.info('Uploading file:', summarizeFileForLog(file))
+          const uploaded = await window.api.file.upload(file)
+          logger.info('Uploaded file:', summarizeFileForLog(uploaded))
+          if (uploaded?.id) {
+            trackedIds.add(uploaded.id)
+            this.uploadingFileIds.add(uploaded.id)
+          }
+          return uploaded
+        })
+      )
+      return await this.upsertFilesInTx(uploadedFiles)
+    } finally {
+      for (const id of trackedIds) {
+        this.uploadingFileIds.delete(id)
+      }
+    }
   }
 
   static async cleanupUncommittedDraftFiles(files: FileMetadata[]): Promise<void> {
@@ -176,8 +244,65 @@ class FileManager {
   }
 
   static async resolvePreviewUrl(file: FileMetadata): Promise<string> {
-    const imageData = await window.api.file.base64Image(file.id + file.ext)
+    const key = file.id + file.ext
+    const cached = this.previewUrlCache.get(key)
+    if (cached) {
+      cached.refCount += 1
+      return cached.url
+    }
+
+    if (typeof window.api?.file?.binaryImage === 'function' && typeof URL?.createObjectURL === 'function') {
+      let pending = this.previewUrlPending.get(key)
+      if (!pending) {
+        pending = (async () => {
+          const binary = await window.api.file.binaryImage(key)
+          if (!binary?.data || binary.data.byteLength === 0) {
+            return ''
+          }
+          const bytes = binary.data instanceof Uint8Array ? binary.data : new Uint8Array(binary.data)
+          const part =
+            bytes.buffer instanceof ArrayBuffer &&
+            bytes.byteOffset === 0 &&
+            bytes.byteLength === bytes.buffer.byteLength
+              ? bytes.buffer
+              : bytes.slice().buffer
+          const blob = new Blob([part], { type: binary.mime || 'application/octet-stream' })
+          return URL.createObjectURL(blob)
+        })().finally(() => {
+          this.previewUrlPending.delete(key)
+        })
+        this.previewUrlPending.set(key, pending)
+      }
+
+      const objectUrl = await pending
+      if (objectUrl) {
+        const current = this.previewUrlCache.get(key)
+        if (current) {
+          current.refCount += 1
+          return current.url
+        }
+        this.previewUrlCache.set(key, { url: objectUrl, refCount: 1 })
+        return objectUrl
+      }
+      return ''
+    }
+
+    const imageData = await window.api.file.base64Image(key)
     return imageData.data
+  }
+
+  static releasePreviewUrl(file: Pick<FileMetadata, 'id' | 'ext'> | null | undefined): void {
+    if (!file?.id) return
+    const key = file.id + file.ext
+    const cached = this.previewUrlCache.get(key)
+    if (!cached) return
+    cached.refCount -= 1
+    if (cached.refCount <= 0) {
+      this.previewUrlCache.delete(key)
+      if (typeof URL?.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(cached.url)
+      }
+    }
   }
 
   static getFileUrl(file: FileMetadata) {

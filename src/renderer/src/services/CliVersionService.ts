@@ -1,3 +1,4 @@
+import { loggerService } from '@logger'
 import store from '@renderer/store'
 import { setCliVersion } from '@renderer/store/llm'
 import { getTauriNativeFetch } from '@renderer/utils/tauriNativeFetch'
@@ -10,6 +11,7 @@ import {
 } from '@shared/cliIdentity'
 import { PROVIDER_PLATFORMS, type ProviderPlatform } from '@shared/platforms'
 
+const logger = loggerService.withContext('CliVersionService')
 let environment = globalThis.navigator?.platform || 'unknown'
 const pending = new Map<ProviderPlatform, Promise<void>>()
 
@@ -40,7 +42,8 @@ export function syncCliVersion(platform: ProviderPlatform, force = false): Promi
           }
         })
       )
-    } catch {
+    } catch (error) {
+      logger.warn(`Failed to sync CLI version for ${platform}; keeping fallback version`, error as Error)
       store.dispatch(setCliVersion({ platform, cache: { ...previous, version: current, checkedAt: now } }))
     } finally {
       clearTimeout(timeout)
@@ -57,7 +60,9 @@ export function startCliVersionSync(): () => void {
     .then((info) => {
       environment = `${info.platform || globalThis.navigator?.platform || 'unknown'}; ${info.arch || 'unknown'}`
     })
-    .catch(() => {})
+    .catch((error) => {
+      logger.warn('Failed to read app info for CLI version user-agent environment', error as Error)
+    })
   const sync = () => {
     for (const platform of PROVIDER_PLATFORMS) void syncCliVersion(platform)
   }

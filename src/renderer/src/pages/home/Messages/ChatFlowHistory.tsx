@@ -66,8 +66,8 @@ const CustomNode: FC<{ data: any }> = ({ data }) => {
   // 根据消息类型设置不同的样式和图标
   if (nodeType === 'user') {
     borderColor = 'var(--color-icon)'
-    backgroundColor = 'color-mix(in srgb, var(--color-link) 4%, var(--color-background))'
-    gradientColor = 'color-mix(in srgb, var(--color-link) 10%, var(--color-background))'
+    backgroundColor = 'var(--color-link-bg-subtle)'
+    gradientColor = 'var(--color-link-bg-soft)'
     title = data.userName || t('chat.history.user_node')
 
     // 用户头像
@@ -82,8 +82,8 @@ const CustomNode: FC<{ data: any }> = ({ data }) => {
     }
   } else if (nodeType === 'assistant') {
     borderColor = 'var(--color-primary)'
-    backgroundColor = 'color-mix(in srgb, var(--color-primary) 4%, var(--color-background))'
-    gradientColor = 'color-mix(in srgb, var(--color-primary) 10%, var(--color-background))'
+    backgroundColor = 'var(--color-primary-bg-subtle)'
+    gradientColor = 'var(--color-primary-bg-soft)'
     title = `${data.model || t('chat.history.assistant_node')}`
 
     // 模型头像
@@ -157,7 +157,7 @@ const CustomNode: FC<{ data: any }> = ({ data }) => {
         style={{
           borderColor,
           background: `linear-gradient(135deg, ${backgroundColor} 0%, ${gradientColor} 100%)`,
-          boxShadow: `0 4px 10px rgba(0, 0, 0, 0.1), 0 0 0 2px color-mix(in srgb, ${borderColor} 25%, transparent)`
+          boxShadow: `0 4px 10px rgba(0, 0, 0, 0.1), 0 0 0 2px ${nodeType === 'assistant' ? 'var(--color-primary-ring)' : 'var(--color-flow-node-ring)'}`
         }}
         onClick={handleNodeClick}>
         <Handle type="target" position={Position.Top} style={handleStyle} isConnectable={false} />
@@ -548,7 +548,7 @@ const CustomNodeContainer = styled.div`
     transform: translateY(-2px);
     box-shadow:
       0 6px 10px rgba(0, 0, 0, 0.1),
-      0 0 0 2px color-mix(in srgb, ${(props) => props.style?.borderColor || 'var(--color-border)'} 50%, transparent) !important;
+      0 0 0 2px var(--color-flow-node-ring-hover) !important;
     filter: brightness(1.02);
   }
 

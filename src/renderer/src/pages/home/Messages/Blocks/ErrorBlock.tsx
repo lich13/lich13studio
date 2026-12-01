@@ -2,7 +2,6 @@ import { showErrorDetailPopup } from '@renderer/components/ErrorDetailModal'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { getHttpMessageLabel, getProviderLabel } from '@renderer/i18n/label'
 import { getProviderById } from '@renderer/services/AssistantService'
-import type { DiagnosisResult } from '@renderer/services/ErrorDiagnosisService'
 import { useAppDispatch } from '@renderer/store'
 import { removeBlocksThunk } from '@renderer/store/thunk/messageThunk'
 import type { ErrorMessageBlock, Message } from '@renderer/types/newMessage'
@@ -101,7 +100,6 @@ const MessageErrorInfo: React.FC<{ block: ErrorMessageBlock; message: Message }>
     showErrorDetailPopup({
       error: block.error,
       blockId: block.id,
-      cachedDiagnosis: block.metadata?.diagnosis as DiagnosisResult | undefined,
       diagnosisContext
     })
   }
@@ -115,16 +113,16 @@ const MessageErrorInfo: React.FC<{ block: ErrorMessageBlock; message: Message }>
 
   return (
     <div
-      className="group relative my-2 cursor-pointer rounded-lg border px-3.5 py-3 text-[13px] transition-all duration-200 hover:border-[color-mix(in_srgb,var(--color-error)_35%,transparent)] hover:bg-[color-mix(in_srgb,var(--color-error)_7%,transparent)]"
+      className="group relative my-2 cursor-pointer rounded-lg border px-3.5 py-3 text-[13px] transition-all duration-200 hover:border-(--color-error-border-hover) hover:bg-(--color-error-bg-hover)"
       style={{
-        borderColor: 'color-mix(in srgb, var(--color-error) 20%, transparent)',
-        background: 'color-mix(in srgb, var(--color-error) 4%, transparent)'
+        borderColor: 'var(--color-error-border-subtle)',
+        background: 'var(--color-error-bg-subtle)'
       }}
       onClick={showErrorDetail}>
       {/* Close button */}
       <button
         type="button"
-        className="absolute top-1.5 right-1.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded border-none bg-transparent opacity-100 transition-all duration-150 hover:bg-[color-mix(in_srgb,var(--color-error)_12%,transparent)] hover:text-(--color-error) focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
+        className="absolute top-1.5 right-1.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded border-none bg-transparent opacity-100 transition-all duration-150 hover:bg-(--color-error-bg-soft) hover:text-(--color-error) focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
         onClick={onRemoveBlock}
         aria-label="close"
         title={t('common.close')}>
@@ -154,7 +152,7 @@ const MessageErrorInfo: React.FC<{ block: ErrorMessageBlock; message: Message }>
           <Button
             size="small"
             type="default"
-            className="inline-flex items-center gap-1 rounded-[5px] border-[color-mix(in_srgb,var(--color-error)_25%,transparent)] text-(--color-error) text-xs hover:border-(--color-error)"
+            className="inline-flex items-center gap-1 rounded-[5px] border-(--color-error-border-subtle) text-(--color-error) text-xs hover:border-(--color-error)"
             onClick={onNavigate}>
             <Settings size={12} />
             {t('error.diagnosis.go_to_settings')}

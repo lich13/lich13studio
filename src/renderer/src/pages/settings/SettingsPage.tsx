@@ -1,43 +1,117 @@
 import { Navbar, NavbarCenter } from '@renderer/components/app/Navbar'
 import Scrollbar from '@renderer/components/Scrollbar'
-import ModelSettings from '@renderer/pages/settings/ModelSettings/ModelSettings'
+import { useAssistants } from '@renderer/hooks/useAssistant'
 import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
-import { Divider as AntDivider } from 'antd'
-import { Cloud, HardDrive, MonitorCog, Package, Settings2, Zap } from 'lucide-react'
+import { Button, Divider as AntDivider } from 'antd'
+import {
+  ArrowLeft,
+  ChevronRight,
+  Cloud,
+  HardDrive,
+  MonitorCog,
+  Package,
+  Settings2,
+  SlidersHorizontal,
+  Zap
+} from 'lucide-react'
 import type { FC } from 'react'
-import { useEffect, useRef } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import styled from 'styled-components'
 
-import DataSettings from './DataSettings/DataSettings'
-import DisplaySettings from './DisplaySettings/DisplaySettings'
-import GeneralSettings from './GeneralSettings'
-import { ProviderList } from './ProviderSettings'
-import QuickPhraseSettings from './QuickPhraseSettings'
+const AssistantSettingsTab = lazy(
+  () => import('@renderer/pages/home/components/ChatNavBar/Tools/SettingsTab/AssistantSettingsTab')
+)
+const DataSettings = lazy(() => import('./DataSettings/DataSettings'))
+const DisplaySettings = lazy(() => import('./DisplaySettings/DisplaySettings'))
+const GeneralSettings = lazy(() => import('./GeneralSettings'))
+const ModelSettings = lazy(() => import('./ModelSettings/ModelSettings'))
+const ProviderList = lazy(() => import('./ProviderSettings/ProviderList'))
+const QuickPhraseSettings = lazy(() => import('./QuickPhraseSettings'))
+
+const MobileReadingSettings: FC = () => {
+  const { assistants } = useAssistants()
+  const location = useLocation()
+  const targetId = (location.state as { assistantId?: string } | null)?.assistantId
+  const assistant = assistants.find((item) => item.id === targetId) ?? assistants[0]
+  if (!assistant) return null
+  return <AssistantSettingsTab assistant={assistant} />
+}
 
 const SettingsPage: FC = () => {
-  const { pathname } = useLocation()
+  const { pathname, state } = useLocation()
   const navigate = useNavigate()
   const { t } = useTranslation()
-  const pillsRef = useRef<HTMLElement | null>(null)
 
   const isRoute = (path: string): string => (pathname === path || pathname.startsWith(`${path}/`) ? 'active' : '')
-  const activeMobilePage = pathname.split('/')[2] || 'provider'
+  const subRoute = pathname.split('/')[2] || ''
+  const isMobileIndex = runtimeCapabilities.android && !subRoute
+
+  const mobileEntries = [
+    {
+      key: 'provider',
+      label: t('settings.provider.title'),
+      description: t('mobile.settingsIndex.providerDesc'),
+      icon: Cloud
+    },
+    {
+      key: 'model',
+      label: t('settings.model'),
+      description: t('mobile.settingsIndex.modelDesc'),
+      icon: Package
+    },
+    {
+      key: 'reading',
+      label: t('mobile.settingsIndex.reading'),
+      description: t('mobile.settingsIndex.readingDesc'),
+      icon: SlidersHorizontal
+    },
+    {
+      key: 'general',
+      label: t('settings.general.label'),
+      description: t('mobile.settingsIndex.generalDesc'),
+      icon: Settings2
+    },
+    {
+      key: 'display',
+      label: t('settings.display.title'),
+      description: t('mobile.settingsIndex.displayDesc'),
+      icon: MonitorCog
+    },
+    {
+      key: 'data',
+      label: t('settings.data.title'),
+      description: t('mobile.settingsIndex.dataDesc'),
+      icon: HardDrive
+    },
+    {
+      key: 'quickphrase',
+      label: t('settings.quickPhrase.title'),
+      description: t('mobile.settingsIndex.quickPhraseDesc'),
+      icon: Zap
+    }
+  ]
+
+  const activeEntry = mobileEntries.find((entry) => entry.key === subRoute)
+  const fromSettingsIndex = Boolean((state as { fromSettingsIndex?: boolean } | null)?.fromSettingsIndex)
+  const [nestedMobileHeader, setNestedMobileHeader] = useState<{ title: string; onBack: () => void } | null>(null)
 
   useEffect(() => {
-    if (!runtimeCapabilities.android) return
-    const activeEl = pillsRef.current?.querySelector<HTMLElement>('.mobile-pill.active')
-    activeEl?.scrollIntoView?.({ inline: 'center', block: 'nearest' })
-  }, [activeMobilePage])
-  const mobileTabs = [
-    { key: 'provider', label: t('settings.provider.title'), icon: Cloud },
-    { key: 'model', label: t('settings.model'), icon: Package },
-    { key: 'general', label: t('settings.general.label'), icon: Settings2 },
-    { key: 'display', label: t('settings.display.title'), icon: MonitorCog },
-    { key: 'data', label: t('settings.data.title'), icon: HardDrive },
-    { key: 'quickphrase', label: t('settings.quickPhrase.title'), icon: Zap }
-  ]
+    setNestedMobileHeader(null)
+  }, [subRoute])
+
+  const handleMobileBackClick = () => {
+    if (nestedMobileHeader) {
+      nestedMobileHeader.onBack()
+      return
+    }
+    if (fromSettingsIndex) {
+      navigate('/settings')
+    } else {
+      navigate('/')
+    }
+  }
 
   return (
     <Container className="settings-page">
@@ -45,24 +119,45 @@ const SettingsPage: FC = () => {
         <NavbarCenter style={{ borderRight: 'none' }}>{t('settings.title')}</NavbarCenter>
       </Navbar>
       <ContentContainer id="content-container">
-        {runtimeCapabilities.android && (
-          <nav ref={pillsRef} className="mobile-settings-pills" aria-label={t('settings.title')}>
-            {mobileTabs.map(({ key, label, icon: Icon }) => {
-              const active = activeMobilePage === key
-              return (
-                <button
+        {runtimeCapabilities.android && isMobileIndex && (
+          <MobileIndexContainer data-testid="mobile-settings-index">
+            <MobileIndexHeader>{t('settings.title')}</MobileIndexHeader>
+            <MobileIndexList>
+              {mobileEntries.map(({ key, label, description, icon: Icon }) => (
+                <MobileIndexItem
                   key={key}
                   type="button"
-                  className={`mobile-pill ${active ? 'active' : ''}`}
-                  aria-current={active ? 'page' : undefined}
-                  onClick={() => navigate(`/settings/${key}`)}>
-                  <Icon size={15} />
-                  <span>{label}</span>
-                </button>
-              )
-            })}
-          </nav>
+                  data-settings-entry={key}
+                  onClick={() => navigate(`/settings/${key}`, { state: { fromSettingsIndex: true } })}>
+                  <MobileIndexIcon>
+                    <Icon size={20} />
+                  </MobileIndexIcon>
+                  <MobileIndexMeta>
+                    <MobileIndexTitle>{label}</MobileIndexTitle>
+                    <MobileIndexDescription>{description}</MobileIndexDescription>
+                  </MobileIndexMeta>
+                  <ChevronRight size={18} color="var(--color-text-3)" />
+                </MobileIndexItem>
+              ))}
+            </MobileIndexList>
+          </MobileIndexContainer>
         )}
+
+        {runtimeCapabilities.android && !isMobileIndex && (
+          <div className="mobile-detail-header">
+            <Button
+              type="text"
+              className="mobile-back-btn"
+              icon={<ArrowLeft size={18} />}
+              onClick={handleMobileBackClick}>
+              {t('common.back')}
+            </Button>
+            <div className="mobile-detail-title">
+              {nestedMobileHeader?.title ?? activeEntry?.label ?? t('settings.title')}
+            </div>
+          </div>
+        )}
+
         {!runtimeCapabilities.android && (
           <SettingMenus>
             <MenuItemLink to="/settings/provider">
@@ -104,17 +199,25 @@ const SettingsPage: FC = () => {
             </MenuItemLink>
           </SettingMenus>
         )}
-        <SettingContent className="settings-content">
-          <Routes>
-            <Route path="provider" element={<ProviderList />} />
-            <Route path="model" element={<ModelSettings />} />
-            <Route path="quickphrase" element={<QuickPhraseSettings />} />
-            <Route path="general/*" element={<GeneralSettings />} />
-            <Route path="display" element={<DisplaySettings />} />
-            <Route path="data" element={<DataSettings />} />
-            <Route path="*" element={<Navigate to="/settings/provider" replace />} />
-          </Routes>
-        </SettingContent>
+
+        {!isMobileIndex && (
+          <SettingContent className="settings-content">
+            <Suspense fallback={null}>
+              <Routes>
+                <Route path="provider" element={<ProviderList onMobileHeaderChange={setNestedMobileHeader} />} />
+                <Route path="model" element={<ModelSettings />} />
+                <Route path="reading" element={<MobileReadingSettings />} />
+                <Route path="quickphrase" element={<QuickPhraseSettings />} />
+                <Route path="general/*" element={<GeneralSettings />} />
+                <Route path="display" element={<DisplaySettings />} />
+                <Route path="data" element={<DataSettings />} />
+                {!runtimeCapabilities.android && (
+                  <Route path="*" element={<Navigate to="/settings/provider" replace />} />
+                )}
+              </Routes>
+            </Suspense>
+          </SettingContent>
+        )}
       </ContentContainer>
     </Container>
   )
@@ -132,8 +235,86 @@ const ContentContainer = styled.div`
   flex: 1;
   min-width: 0;
   flex-direction: row;
-  height: calc(100vh - var(--navbar-height));
+  height: calc(var(--app-viewport-height, 100vh) - var(--navbar-height));
   padding: 1px 0;
+`
+
+const MobileIndexContainer = styled.div`
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px 20px;
+  gap: 12px;
+`
+
+const MobileIndexHeader = styled.h1`
+  margin: 4px 2px 2px;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--color-text);
+`
+
+const MobileIndexList = styled.div`
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+`
+
+const MobileIndexItem = styled.button`
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 0.5px solid var(--color-border);
+  background: var(--color-background-soft);
+  color: var(--color-text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+
+  &:active {
+    background: var(--color-background-mute);
+  }
+`
+
+const MobileIndexIcon = styled.span`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--color-background);
+  color: var(--color-primary);
+  flex-shrink: 0;
+`
+
+const MobileIndexMeta = styled.span`
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+`
+
+const MobileIndexTitle = styled.span`
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+`
+
+const MobileIndexDescription = styled.span`
+  font-size: 12px;
+  color: var(--color-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 `
 
 const SettingMenus = styled(Scrollbar)`
@@ -151,7 +332,7 @@ const MenuItemLink = styled(Link)`
   color: var(--color-text-1);
 `
 
-const MenuItem = styled.li`
+const MenuItem = styled.div`
   display: flex;
   flex-direction: row;
   align-items: center;

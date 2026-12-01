@@ -6,7 +6,7 @@ const windowCaptureTool = defineTool({
   key: 'window_capture',
   condition: () => runtimeCapabilities.screenCapture,
   label: (t) => t('chat.input.capture.label'),
-  visibleInScopes: [TopicType.Chat, TopicType.Session, 'mini-window'],
+  visibleInScopes: [TopicType.Chat, 'mini-window'],
   dependencies: {
     state: ['couldAddImageFile'] as const,
     actions: ['setFiles'] as const

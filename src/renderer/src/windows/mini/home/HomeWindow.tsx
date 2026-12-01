@@ -136,13 +136,20 @@ const HomeWindow: FC<{ draggable?: boolean }> = ({ draggable = true }) => {
 
   useEffect(() => {
     let isCancelled = false
+    const acquiredFiles: FileMetadata[] = []
 
     const loadPreviewUrls = async () => {
       const imageFiles = files.filter((file) => file.type === FILE_TYPE.IMAGE)
       const previews = await Promise.all(
         imageFiles.map(async (file) => {
           try {
-            return [file.id, await FileManager.resolvePreviewUrl(file)] as const
+            const url = await FileManager.resolvePreviewUrl(file)
+            if (isCancelled) {
+              if (url) FileManager.releasePreviewUrl(file)
+              return null
+            }
+            if (url) acquiredFiles.push(file)
+            return [file.id, url] as const
           } catch (error) {
             logger.warn('Failed to resolve mini window attachment preview:', error as Error)
             return null
@@ -159,6 +166,9 @@ const HomeWindow: FC<{ draggable?: boolean }> = ({ draggable = true }) => {
 
     return () => {
       isCancelled = true
+      for (const file of acquiredFiles) {
+        FileManager.releasePreviewUrl(file)
+      }
     }
   }, [files])
 
@@ -989,7 +999,7 @@ const HeaderIconButton = styled(Button)`
   &:focus-visible {
     color: var(--color-primary);
     background: var(--color-background-mute);
-    border-color: color-mix(in srgb, var(--color-primary) 38%, var(--color-border));
+    border-color: var(--color-primary-border-soft);
   }
 `
 
@@ -1040,7 +1050,7 @@ const ContentArea = styled.main`
   overflow: hidden;
   border: 1px solid var(--color-border);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--color-background-soft) 70%, transparent);
+  background: var(--color-surface-glass);
   -webkit-app-region: none;
 `
 

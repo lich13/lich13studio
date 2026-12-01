@@ -5,6 +5,7 @@ import { isEmbeddingModel, isRerankModel, isTextToImageModel } from '@renderer/c
 import { useTheme } from '@renderer/context/ThemeProvider'
 import { useDefaultModel } from '@renderer/hooks/useAssistant'
 import { useProviders } from '@renderer/hooks/useProvider'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { getModelUniqId, hasModel } from '@renderer/services/ModelService'
 import type { Model } from '@renderer/types'
 import { Button } from 'antd'
@@ -59,13 +60,17 @@ const ModelSettings: FC<ModelSettingsProps> = ({
             {t('settings.models.default_assistant_model')}
           </HStack>
         </SettingTitle>
-        <HStack alignItems="center">
+        <HStack alignItems="center" style={{ width: '100%', minWidth: 0 }}>
           <ModelSelector
             providers={providers}
             predicate={modelPredicate}
             value={defaultModelValue}
             defaultValue={defaultModelValue}
-            style={{ width: compact ? '100%' : 360 }}
+            style={{
+              width: compact || runtimeCapabilities.android ? '100%' : 360,
+              minWidth: 0,
+              flex: runtimeCapabilities.android ? 1 : undefined
+            }}
             size={compact ? 'large' : 'middle'}
             onChange={(value) => setDefaultModel(find(allModels, JSON.parse(value)) as Model)}
             placeholder={t('settings.models.empty')}
@@ -86,13 +91,17 @@ const ModelSettings: FC<ModelSettingsProps> = ({
             <InfoTooltip title={t('settings.models.quick_model.tooltip')} />
           </HStack>
         </SettingTitle>
-        <HStack alignItems="center">
+        <HStack alignItems="center" style={{ width: '100%', minWidth: 0 }}>
           <ModelSelector
             providers={providers}
             predicate={modelPredicate}
             value={defaultQuickModel}
             defaultValue={defaultQuickModel}
-            style={{ width: compact ? '100%' : 360 }}
+            style={{
+              width: compact || runtimeCapabilities.android ? '100%' : 360,
+              minWidth: 0,
+              flex: runtimeCapabilities.android ? 1 : undefined
+            }}
             size={compact ? 'large' : 'middle'}
             onChange={(value) => setQuickModel(find(allModels, JSON.parse(value)) as Model)}
             placeholder={t('settings.models.empty')}

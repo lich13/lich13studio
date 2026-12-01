@@ -5,7 +5,7 @@ import './assets/styles/mobile.css'
 import './services/mobile/runtime'
 
 import StartupScreen from '@renderer/components/StartupScreen'
-import { MemoryKeyv } from '@renderer/utils/memoryKeyv'
+import { ensureMemoryKeyv } from '@renderer/utils/memoryKeyv'
 import { lazy, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ErrorBoundary } from 'react-error-boundary'
@@ -27,9 +27,7 @@ const App = lazy(async () => {
   return import('./App')
 })
 
-if (!window.keyv) {
-  window.keyv = new MemoryKeyv()
-}
+ensureMemoryKeyv()
 
 function BootApp() {
   return (

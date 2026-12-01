@@ -11,12 +11,18 @@ export function splitKeywordsToTerms(keywords: string): string[] {
     .filter((term) => term.length > 0)
 }
 
-function buildWholeWordPattern(escapedTerm: string): string {
-  // "Whole word" here means: do not match inside a larger alphanumeric token.
-  // This avoids false positives like:
-  // - API keys: "IMr4WSMS5dwa52"
-  // - suffixes: "mechanis[m][s]" when searching "sms"
-  return `(?<![\\p{L}\\p{N}])${escapedTerm}(?![\\p{L}\\p{N}])`
+const WORD_EDGE_CHAR_REGEX = /[\p{Script=Latin}\p{Nd}_]/u
+
+function buildWholeWordPattern(rawTerm: string, escapedTerm: string): string {
+  // Apply whole-word boundary checks only on Latin/ASCII-alphanumeric edges so
+  // CJK terms match naturally inside continuous sentences while avoiding false
+  // positives inside Latin/numeric identifiers (e.g. "sms" in "mechanisms" or API keys).
+  const chars = Array.from(rawTerm)
+  const firstChar = chars[0] ?? ''
+  const lastChar = chars[chars.length - 1] ?? ''
+  const leftBoundary = WORD_EDGE_CHAR_REGEX.test(firstChar) ? '(?<![\\p{Script=Latin}\\p{Nd}_])' : ''
+  const rightBoundary = WORD_EDGE_CHAR_REGEX.test(lastChar) ? '(?![\\p{Script=Latin}\\p{Nd}_])' : ''
+  return `${leftBoundary}${escapedTerm}${rightBoundary}`
 }
 
 function addRegexFlag(flags: string, flag: string): string {
@@ -25,7 +31,7 @@ function addRegexFlag(flags: string, flag: string): string {
 
 export function buildKeywordPattern(term: string, matchMode: KeywordMatchMode): string {
   const escaped = escapeRegex(term)
-  return matchMode === 'whole-word' ? buildWholeWordPattern(escaped) : escaped
+  return matchMode === 'whole-word' ? buildWholeWordPattern(term, escaped) : escaped
 }
 
 export function buildKeywordRegex(term: string, options: { matchMode: KeywordMatchMode; flags?: string }): RegExp {

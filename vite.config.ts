@@ -185,6 +185,19 @@ export default defineConfig({
         index: resolve(__dirname, 'src/renderer/index.html'),
         miniWindow: resolve(__dirname, 'src/renderer/miniWindow.html')
       },
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/scheduler/')
+          ) {
+            return 'vendor-react'
+          }
+          return undefined
+        }
+      },
       onwarn(warning, warn) {
         if (warning.code === 'COMMONJS_VARIABLE_IN_ESM') return
         warn(warning)

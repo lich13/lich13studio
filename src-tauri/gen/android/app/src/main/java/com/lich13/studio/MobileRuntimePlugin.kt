@@ -3,20 +3,26 @@ package com.lich13.studio
 import android.app.Activity
 import android.app.NotificationManager
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Base64
+import android.view.View
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import androidx.core.view.WindowInsetsControllerCompat
 import app.tauri.annotation.*
 import app.tauri.plugin.*
 import java.io.File
 import java.security.KeyStore
+import java.util.UUID
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -25,7 +31,18 @@ import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 
 @InvokeArg
-class MobileArgs { var id: String = ""; var value: String = ""; var path: String = ""; var name: String = ""; var url: String = ""; var request: Boolean = false }
+class MobileArgs {
+    var id: String = ""
+    var value: String = ""
+    var path: String = ""
+    var name: String = ""
+    var url: String = ""
+    var request: Boolean = false
+    var html: String = ""
+    var fileName: String = ""
+    var dark: Boolean = false
+    var backgroundColor: String = ""
+}
 
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "taskNotifications")])
 class MobileRuntimePlugin(private val activity: Activity) : Plugin(activity) {
@@ -134,6 +151,84 @@ class MobileRuntimePlugin(private val activity: Activity) : Plugin(activity) {
             require(uri.scheme in listOf("https", "http", "mailto", "tel"))
             currentActivity().startActivity(Intent(Intent.ACTION_VIEW, uri)); invoke.resolve()
         } catch (_: Exception) { invoke.reject("无法打开链接") }
+    }
+    @Command fun openHtmlArtifact(invoke: Invoke) {
+        val args = invoke.parseArgs(MobileArgs::class.java)
+        val maxHtmlBytes = 16 * 1024 * 1024
+        if (args.html.length > maxHtmlBytes) {
+            invoke.reject("HTML 内容过大")
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val htmlBytes = args.html.toByteArray(Charsets.UTF_8)
+                if (htmlBytes.size > maxHtmlBytes) {
+                    invoke.reject("HTML 内容过大")
+                    return@execute
+                }
+                val artifactsDir = File(appContext.cacheDir, "artifacts")
+                if (!artifactsDir.exists()) artifactsDir.mkdirs()
+                val cutoff = System.currentTimeMillis() - 3600_000L
+                artifactsDir.listFiles()?.forEach { candidate ->
+                    if (candidate.isFile && candidate.lastModified() < cutoff) {
+                        candidate.delete()
+                    }
+                }
+                val rawName = args.fileName.trim()
+                    .substringAfterLast('/')
+                    .substringAfterLast('\\')
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .trim('.')
+                val baseName = if (rawName.isBlank()) "artifacts-preview.html"
+                else if (rawName.endsWith(".html", ignoreCase = true) || rawName.endsWith(".htm", ignoreCase = true)) rawName
+                else "$rawName.html"
+                val outFile = File(artifactsDir, "${UUID.randomUUID()}-$baseName")
+                outFile.writeBytes(htmlBytes)
+                val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", outFile)
+                val intent = Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "text/html")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val active = currentActivity()
+                active.runOnUiThread {
+                    try {
+                        active.startActivity(intent)
+                        invoke.resolve(JSObject().put("opened", true))
+                    } catch (_: ActivityNotFoundException) {
+                        invoke.reject("未找到可打开 HTML 的外部应用")
+                    } catch (_: Exception) {
+                        invoke.reject("无法打开 HTML 文件")
+                    }
+                }
+            } catch (_: Exception) {
+                invoke.reject("无法打开 HTML 文件")
+            }
+        }
+    }
+    @Command fun setSystemBars(invoke: Invoke) {
+        val args = invoke.parseArgs(MobileArgs::class.java)
+        val active = currentActivity()
+        active.runOnUiThread {
+            try {
+                val window = active.window
+                val controller = WindowInsetsControllerCompat(window, window.decorView)
+                val lightIcons = !args.dark
+                controller.isAppearanceLightStatusBars = lightIcons
+                controller.isAppearanceLightNavigationBars = lightIcons
+                if (args.backgroundColor.isNotBlank()) {
+                    val color = Color.parseColor(args.backgroundColor)
+                    window.decorView.setBackgroundColor(color)
+                    (MainActivity.web.get()?.parent as? View)?.setBackgroundColor(color)
+                    @Suppress("DEPRECATION")
+                    if (Build.VERSION.SDK_INT < 35) {
+                        window.statusBarColor = color
+                        window.navigationBarColor = color
+                    }
+                }
+                invoke.resolve()
+            } catch (_: Exception) {
+                invoke.reject("无法更新系统栏样式")
+            }
+        }
     }
     @Command fun saveFile(invoke: Invoke) {
         val args = invoke.parseArgs(MobileArgs::class.java)

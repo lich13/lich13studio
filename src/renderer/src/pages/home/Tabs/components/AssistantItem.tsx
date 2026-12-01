@@ -1,11 +1,12 @@
 import AssistantAvatar from '@renderer/components/Avatar/AssistantAvatar'
 import { CopyIcon, DeleteIcon, EditIcon } from '@renderer/components/Icons'
+import { MobileActionSheet, type MobileActionSheetItem } from '@renderer/components/mobile'
 import PromptPopup from '@renderer/components/Popups/PromptPopup'
 import { useAssistant, useAssistants } from '@renderer/hooks/useAssistant'
 import { useSettings } from '@renderer/hooks/useSettings'
 import { useTags } from '@renderer/hooks/useTags'
-import AssistantSettingsPopup from '@renderer/pages/settings/AssistantSettings'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { Assistant, AssistantsSortType } from '@renderer/types'
 import { cn, uuid } from '@renderer/utils'
 import { loadTinyPinyin } from '@renderer/utils/pinyin'
@@ -15,10 +16,14 @@ import { Dropdown } from 'antd'
 import omit from 'lodash/omit'
 import {
   AlignJustify,
+  ArrowDown,
   ArrowDownAZ,
+  ArrowUp,
   ArrowUpAZ,
+  ArrowUpToLine,
   BrushCleaning,
   Check,
+  MoreHorizontal,
   MoreVertical,
   Plus,
   Save,
@@ -149,6 +154,126 @@ const AssistantItem: FC<AssistantItemProps> = ({
     e.stopPropagation()
   }, [])
 
+  const moveAssistantOrder = useCallback(
+    (direction: 'up' | 'down' | 'top') => {
+      const idx = assistants.findIndex((item) => item.id === assistant.id)
+      if (idx === -1) return
+      const targetIdx = direction === 'top' ? 0 : direction === 'up' ? idx - 1 : idx + 1
+      if (targetIdx < 0 || targetIdx >= assistants.length || targetIdx === idx) return
+      const next = [...assistants]
+      const [moved] = next.splice(idx, 1)
+      next.splice(targetIdx, 0, moved)
+      updateAssistants(next)
+    },
+    [assistant.id, assistants, updateAssistants]
+  )
+
+  const handleOpenMobileSheet = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation()
+      const idx = assistants.findIndex((item) => item.id === assistant.id)
+      const items: MobileActionSheetItem[] = [
+        {
+          key: 'edit',
+          label: t('assistants.edit.title'),
+          icon: <EditIcon size={18} />,
+          onClick: async () => {
+            const { default: AssistantSettingsPopup } = await import('@renderer/pages/settings/AssistantSettings')
+            await AssistantSettingsPopup.show({ assistant })
+          }
+        },
+        ...(idx > 0
+          ? [
+              {
+                key: 'move-top',
+                label: t('mobile.sort.moveTop'),
+                icon: <ArrowUpToLine size={18} />,
+                onClick: () => moveAssistantOrder('top')
+              },
+              {
+                key: 'move-up',
+                label: t('mobile.sort.moveUp'),
+                icon: <ArrowUp size={18} />,
+                onClick: () => moveAssistantOrder('up')
+              }
+            ]
+          : []),
+        ...(idx >= 0 && idx < assistants.length - 1
+          ? [
+              {
+                key: 'move-down',
+                label: t('mobile.sort.moveDown'),
+                icon: <ArrowDown size={18} />,
+                onClick: () => moveAssistantOrder('down')
+              }
+            ]
+          : []),
+        {
+          key: 'duplicate',
+          label: t('assistants.copy.title'),
+          icon: <CopyIcon size={18} />,
+          onClick: () => {
+            copyAssistant(assistant)
+          }
+        },
+        {
+          key: 'clear',
+          label: t('assistants.clear.title'),
+          icon: <BrushCleaning size={18} />,
+          onClick: () => {
+            window.modal.confirm({
+              title: t('assistants.clear.title'),
+              content: t('assistants.clear.content'),
+              centered: true,
+              okButtonProps: { danger: true },
+              onOk: removeAllTopics
+            })
+          }
+        },
+        {
+          key: 'sort-asc',
+          label: t('common.sort.pinyin.asc'),
+          icon: <ArrowDownAZ size={18} />,
+          onClick: sortByPinyinAsc
+        },
+        {
+          key: 'sort-desc',
+          label: t('common.sort.pinyin.desc'),
+          icon: <ArrowUpAZ size={18} />,
+          onClick: sortByPinyinDesc
+        },
+        {
+          key: 'delete',
+          label: t('common.delete'),
+          icon: <DeleteIcon size={18} />,
+          danger: true,
+          onClick: () => {
+            window.modal.confirm({
+              title: t('assistants.delete.title'),
+              content: t('assistants.delete.content'),
+              centered: true,
+              okButtonProps: { danger: true },
+              onOk: () => onDelete(assistant)
+            })
+          }
+        }
+      ]
+      void MobileActionSheet.show({ title: assistantName, items })
+    },
+    [
+      assistant,
+      assistantName,
+      assistants,
+      copyAssistant,
+      moveAssistantOrder,
+      onDelete,
+      removeAllTopics,
+      sortByPinyinAsc,
+      sortByPinyinDesc,
+      t
+    ]
+  )
+
   return (
     <Dropdown
       menu={{ items: menuItems }}
@@ -167,15 +292,25 @@ const AssistantItem: FC<AssistantItemProps> = ({
           />
           <AssistantName className="text-nowrap">{assistantName}</AssistantName>
         </AssistantNameRow>
-        {(isActive || isHovered) && (
-          <Dropdown
-            menu={{ items: menuItems }}
-            trigger={['click']}
-            popupRender={(menu) => <div onPointerDown={(e) => e.stopPropagation()}>{menu}</div>}>
-            <MenuButton onClick={handleMenuButtonClick}>
-              <MoreVertical size={14} className="text-(--color-text-secondary)" />
-            </MenuButton>
-          </Dropdown>
+        {runtimeCapabilities.android ? (
+          <button
+            type="button"
+            aria-label={t('common.more')}
+            onClick={handleOpenMobileSheet}
+            className="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg border-none bg-transparent text-(--color-text-2)">
+            <MoreHorizontal size={18} />
+          </button>
+        ) : (
+          (isActive || isHovered) && (
+            <Dropdown
+              menu={{ items: menuItems }}
+              trigger={['click']}
+              popupRender={(menu) => <div onPointerDown={(e) => e.stopPropagation()}>{menu}</div>}>
+              <MenuButton onClick={handleMenuButtonClick}>
+                <MoreVertical size={14} className="text-(--color-text-secondary)" />
+              </MenuButton>
+            </Dropdown>
+          )
         )}
       </Container>
     </Dropdown>
@@ -279,7 +414,10 @@ function getMenuItems({
       label: t('assistants.edit.title'),
       key: 'edit',
       icon: <EditIcon size={14} />,
-      onClick: () => AssistantSettingsPopup.show({ assistant })
+      onClick: async () => {
+        const { default: AssistantSettingsPopup } = await import('@renderer/pages/settings/AssistantSettings')
+        await AssistantSettingsPopup.show({ assistant })
+      }
     },
     {
       label: t('assistants.copy.title'),

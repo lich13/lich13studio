@@ -436,4 +436,66 @@ describe('Tauri native fetch delivery', () => {
       vi.useRealTimers()
     }
   })
+
+  it('streams desktop binary frames over Tauri Channel without event listeners or base64 overhead', async () => {
+    const channels: Array<{ onmessage: (msg: ArrayBuffer) => void; deliver: (msg: ArrayBuffer) => void }> = []
+    class FakeChannel {
+      onmessage: (msg: ArrayBuffer) => void
+      constructor(handler?: (msg: ArrayBuffer) => void) {
+        this.onmessage = handler ?? (() => {})
+        channels.push(this)
+      }
+      // Mirrors @tauri-apps/api/core.js Channel delivery, which invokes onmessage.call(this, msg) without null guard.
+      deliver(msg: ArrayBuffer) {
+        this.onmessage.call(this, msg)
+      }
+    }
+    const desktopInvoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'start_http_request') {
+        const req = args?.request as NativeRequest
+        expect(args?.onEvent).toBe(channels.at(-1))
+        return { requestId: req.requestId, status: 200, statusText: 'OK', headers: [] }
+      }
+      return undefined
+    })
+    const desktopListen = vi.fn()
+    vi.stubGlobal('window', {
+      __TAURI__: { core: { invoke: desktopInvoke, Channel: FakeChannel }, event: { listen: desktopListen } }
+    })
+
+    const fetchFn = getTauriNativeFetch()!
+    const response = await fetchFn('https://api.example.invalid/v1/stream', { method: 'POST', body: 'hi' })
+    expect(desktopListen).not.toHaveBeenCalled()
+    expect(channels).toHaveLength(1)
+
+    const makeFrame = (tag: number, text = '') => {
+      const encoded = new TextEncoder().encode(text)
+      const buf = new Uint8Array(1 + encoded.byteLength)
+      buf[0] = tag
+      buf.set(encoded, 1)
+      return buf.buffer
+    }
+
+    channels[0].deliver(makeFrame(0, 'binary '))
+    channels[0].deliver(makeFrame(0, 'channel!'))
+    channels[0].deliver(makeFrame(1))
+
+    expect(await response.text()).toBe('binary channel!')
+    expect(typeof channels[0].onmessage).toBe('function')
+    // Late frames delivered after stream cleanup must be ignored without throwing TypeError.
+    expect(() => channels[0].deliver(makeFrame(0, 'late'))).not.toThrow()
+
+    // Error frame rejects stream cleanly
+    const errResponse = await fetchFn('https://api.example.invalid/v1/err')
+    channels[1].deliver(makeFrame(2, 'upstream reset'))
+    await expect(errResponse.text()).rejects.toThrow('upstream reset')
+
+    // Late frames delivered after caller abort must also be ignored safely.
+    const abortController = new AbortController()
+    const abortedResponse = await fetchFn('https://api.example.invalid/v1/abort', { signal: abortController.signal })
+    const abortedRead = abortedResponse.text()
+    abortController.abort()
+    await expect(abortedRead).rejects.toMatchObject({ name: 'AbortError' })
+    expect(() => channels[2].deliver(makeFrame(0, 'after-abort'))).not.toThrow()
+  })
 })

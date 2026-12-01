@@ -8,9 +8,10 @@ mod startup;
 #[cfg(not(target_os = "android"))]
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use base64::{engine::general_purpose, Engine as _};
+use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 #[cfg(not(target_os = "android"))]
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 #[cfg(not(target_os = "android"))]
 use image::{ColorType, ImageEncoder};
 use reqwest::header::{
@@ -26,10 +27,12 @@ use startup::LOGIN_STARTUP_ARG;
 use startup::{RestoredWindowMode, ShowReason, StartupVisibility};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
+#[cfg(not(target_os = "android"))]
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,7 +189,6 @@ struct NativeHttpRequest {
     url: String,
     method: String,
     headers: Vec<NativeHttpHeader>,
-    body: Option<Vec<u8>>,
     #[serde(default)]
     body_base64: Option<String>,
     #[serde(default)]
@@ -290,7 +292,7 @@ struct CaptureWindowInfo {
 }
 
 #[cfg(not(target_os = "android"))]
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct PersistedWindowState {
     x: Option<i32>,
@@ -398,6 +400,8 @@ static DEFERRED_MAIN_WINDOW_MODE: OnceLock<Mutex<RestoredWindowMode>> = OnceLock
 static PENDING_WINDOW_STATES: OnceLock<Mutex<HashMap<String, PersistedWindowState>>> =
     OnceLock::new();
 #[cfg(not(target_os = "android"))]
+static LAST_WINDOW_STATES: OnceLock<Mutex<HashMap<String, PersistedWindowState>>> = OnceLock::new();
+#[cfg(not(target_os = "android"))]
 static WINDOW_STATE_SAVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_os = "android"))]
 static WINDOW_STATE_DEBOUNCE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -494,18 +498,35 @@ fn replace_runtime_settings(settings: RuntimeSettings) {
     }
 }
 
-fn load_runtime_settings_from_state() -> Result<RuntimeSettings, String> {
+#[cfg(not(target_os = "android"))]
+struct StartupStateSnapshot {
+    runtime_settings: RuntimeSettings,
+    window_states: HashMap<String, PersistedWindowState>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn load_startup_state_snapshot() -> Result<StartupStateSnapshot, String> {
     let _guard = STATE_FILE_LOCK
         .lock()
         .map_err(|_| String::from("state file lock poisoned"))?;
     let state = load_state_file()?;
-    state
+    let runtime_settings = state
         .get(RUNTIME_SETTINGS_KEY)
         .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| error.to_string())
-        .map(|settings| settings.unwrap_or_default())
+        .and_then(|raw| serde_json::from_value::<RuntimeSettings>(raw).ok())
+        .unwrap_or_default();
+    let mut window_states = HashMap::new();
+    if let Some(map) = state.get(WINDOW_STATE_KEY).and_then(Value::as_object) {
+        for (label, raw) in map {
+            if let Ok(parsed) = serde_json::from_value::<PersistedWindowState>(raw.clone()) {
+                window_states.insert(label.clone(), parsed);
+            }
+        }
+    }
+    Ok(StartupStateSnapshot {
+        runtime_settings,
+        window_states,
+    })
 }
 
 fn update_runtime_setting_in_path(
@@ -516,12 +537,16 @@ fn update_runtime_setting_in_path(
 ) -> Result<RuntimeSettings, String> {
     let mut state = load_state_file_from_path(path)?;
 
-    let mut settings = state
+    let existing_settings = state
         .get(RUNTIME_SETTINGS_KEY)
         .cloned()
-        .and_then(|raw| serde_json::from_value::<RuntimeSettings>(raw).ok())
-        .unwrap_or(current_fallback);
+        .and_then(|raw| serde_json::from_value::<RuntimeSettings>(raw).ok());
+    let mut settings = existing_settings.unwrap_or(current_fallback);
     apply_runtime_setting(&mut settings, key, value)?;
+
+    if existing_settings == Some(settings) {
+        return Ok(settings);
+    }
 
     let root = state
         .as_object_mut()
@@ -1088,6 +1113,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
             TRAY_QUIT_MENU_ID => {
                 APP_EXITING.store(true, Ordering::Relaxed);
+                let _ = flush_pending_window_states();
                 close_auxiliary_windows(app);
                 app.exit(0);
             }
@@ -1112,37 +1138,97 @@ fn remove_native_http_abort(request_id: &str) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+const HTTP_CHANNEL_TAG_DATA: u8 = 0;
+#[cfg(not(target_os = "android"))]
+const HTTP_CHANNEL_TAG_DONE: u8 = 1;
+#[cfg(not(target_os = "android"))]
+const HTTP_CHANNEL_TAG_ERROR: u8 = 2;
+
 async fn emit_native_http_chunk(
     window: &Window,
     request_id: &Arc<str>,
+    abort_handle: &HttpAbortHandle,
+    #[cfg(not(target_os = "android"))] channel: Option<
+        &tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    >,
     chunk: Arc<[u8]>,
     done: bool,
     error: Option<String>,
 ) {
-    let payload = NativeHttpChunkEvent {
-        sequence: None,
-        request_id: request_id.clone(),
-        chunk,
-        done,
-        error,
-    };
     #[cfg(target_os = "android")]
     {
-        let abort = native_http_abort_registry()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(request_id.as_ref())
-            .cloned();
-        if let Some(abort) = abort {
-            http_delivery::emit(window, payload, &abort).await;
-        }
+        let payload = NativeHttpChunkEvent {
+            sequence: None,
+            request_id: request_id.clone(),
+            chunk,
+            done,
+            error,
+        };
+        http_delivery::emit(window, payload, abort_handle).await;
     }
     #[cfg(not(target_os = "android"))]
-    let _ = window.emit_to(
-        tauri::EventTarget::webview_window(window.label()),
-        NATIVE_HTTP_CHUNK_EVENT,
-        payload,
-    );
+    {
+        if window
+            .app_handle()
+            .get_webview_window(window.label())
+            .is_none()
+        {
+            abort_handle.cancel();
+            return;
+        }
+        if let Some(channel) = channel {
+            if !chunk.is_empty() {
+                let mut frame = Vec::with_capacity(1 + chunk.len());
+                frame.push(HTTP_CHANNEL_TAG_DATA);
+                frame.extend_from_slice(&chunk);
+                if channel
+                    .send(tauri::ipc::InvokeResponseBody::Raw(frame))
+                    .is_err()
+                {
+                    abort_handle.cancel();
+                    return;
+                }
+            }
+            if let Some(error_msg) = error {
+                let mut frame = Vec::with_capacity(1 + error_msg.len());
+                frame.push(HTTP_CHANNEL_TAG_ERROR);
+                frame.extend_from_slice(error_msg.as_bytes());
+                if channel
+                    .send(tauri::ipc::InvokeResponseBody::Raw(frame))
+                    .is_err()
+                {
+                    abort_handle.cancel();
+                }
+            } else if done
+                && channel
+                    .send(tauri::ipc::InvokeResponseBody::Raw(vec![
+                        HTTP_CHANNEL_TAG_DONE,
+                    ]))
+                    .is_err()
+            {
+                abort_handle.cancel();
+            }
+            return;
+        }
+        let payload = NativeHttpChunkEvent {
+            sequence: None,
+            request_id: request_id.clone(),
+            chunk,
+            done,
+            error,
+        };
+        if window
+            .emit_to(
+                tauri::EventTarget::webview_window(window.label()),
+                NATIVE_HTTP_CHUNK_EVENT,
+                payload,
+            )
+            .is_err()
+        {
+            abort_handle.cancel();
+        }
+    }
 }
 
 static MOBILE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -1190,6 +1276,7 @@ fn load_state_file_from_path(path: &Path) -> Result<Value, String> {
     Ok(parsed)
 }
 
+#[cfg(not(target_os = "android"))]
 fn load_state_file() -> Result<Value, String> {
     load_state_file_from_path(&state_path()?)
 }
@@ -1223,22 +1310,15 @@ fn save_state_file_to_path(path: &Path, state: &Value) -> Result<String, String>
 }
 
 #[cfg(not(target_os = "android"))]
-fn load_window_state(label: &str) -> Result<Option<PersistedWindowState>, String> {
-    let _guard = STATE_FILE_LOCK
-        .lock()
-        .map_err(|_| String::from("state file lock poisoned"))?;
-    let state = load_state_file()?;
-    let Some(window_state) = state.get(WINDOW_STATE_KEY) else {
-        return Ok(None);
-    };
+fn last_window_states() -> &'static Mutex<HashMap<String, PersistedWindowState>> {
+    LAST_WINDOW_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-    let Some(serialized_window_state) = window_state.get(label) else {
-        return Ok(None);
-    };
-
-    serde_json::from_value(serialized_window_state.clone())
-        .map(Some)
-        .map_err(|error| error.to_string())
+#[cfg(not(target_os = "android"))]
+fn seed_last_window_states(states: HashMap<String, PersistedWindowState>) {
+    if let Ok(mut guard) = last_window_states().lock() {
+        *guard = states;
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1334,12 +1414,17 @@ fn persist_window_state(window: &Window, immediate: bool) -> Result<(), String> 
         return Ok(());
     }
     let label = window.label().to_string();
-    let mut persisted_state = pending_window_states()
+    let previous_state = pending_window_states()
         .lock()
         .ok()
         .and_then(|guard| guard.get(&label).cloned())
-        .or_else(|| load_window_state(&label).ok().flatten())
-        .unwrap_or_default();
+        .or_else(|| {
+            last_window_states()
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&label).cloned())
+        });
+    let mut persisted_state = previous_state.clone().unwrap_or_default();
     let is_maximized = window.is_maximized().map_err(|error| error.to_string())?;
     let is_fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
 
@@ -1358,6 +1443,16 @@ fn persist_window_state(window: &Window, immediate: bool) -> Result<(), String> 
         }
     }
 
+    if previous_state.as_ref() == Some(&persisted_state) {
+        if immediate && APP_EXITING.load(Ordering::Relaxed) {
+            return flush_pending_window_states();
+        }
+        return Ok(());
+    }
+
+    if let Ok(mut guard) = last_window_states().lock() {
+        guard.insert(label.clone(), persisted_state.clone());
+    }
     if let Ok(mut guard) = pending_window_states().lock() {
         guard.insert(label, persisted_state);
     }
@@ -1473,6 +1568,7 @@ fn handle_run_event(app: &AppHandle, event: &RunEvent) {
             }
 
             APP_EXITING.store(true, Ordering::Relaxed);
+            let _ = flush_pending_window_states();
             close_auxiliary_windows(app);
         }
         #[cfg(target_os = "macos")]
@@ -1655,7 +1751,7 @@ async fn save_base64_image(data: String) -> Result<TauriFileMetadata, String> {
             size: decoded.bytes.len() as u64,
             ext: decoded.extension.clone(),
             file_type: file_type_from_extension(&decoded.extension).to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: format_system_time(SystemTime::now()),
             count: 1,
         })
     })
@@ -1785,11 +1881,20 @@ fn obsidian_vaults() -> Result<Vec<ObsidianVaultInfo>, String> {
     parse_obsidian_vaults(&config_content)
 }
 
-fn traverse_obsidian_directory(
+const MAX_OBSIDIAN_DEPTH: usize = 32;
+const MAX_OBSIDIAN_ENTRIES: usize = 50_000;
+
+fn traverse_obsidian_directory_with_limits(
     dir_path: &Path,
     relative_path: &str,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
     results: &mut Vec<ObsidianFileInfo>,
 ) -> Result<(), String> {
+    if results.len() >= max_entries {
+        return Ok(());
+    }
     if !relative_path.is_empty() {
         let name = Path::new(relative_path)
             .file_name()
@@ -1802,17 +1907,37 @@ fn traverse_obsidian_directory(
             r#type: String::from("folder"),
             name,
         });
+        if results.len() >= max_entries {
+            return Ok(());
+        }
     }
 
-    let mut entries = fs::read_dir(dir_path)
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+    if depth >= max_depth {
+        return Ok(());
+    }
 
+    let read_dir = match fs::read_dir(dir_path) {
+        Ok(dir) => dir,
+        Err(error) if depth > 0 => {
+            let _ = error;
+            return Ok(());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if results.len() >= max_entries {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let item_name = entry.file_name().to_string_lossy().to_string();
         if item_name.starts_with('.') {
             continue;
@@ -1826,7 +1951,14 @@ fn traverse_obsidian_directory(
 
         let full_path = entry.path();
         if file_type.is_dir() {
-            traverse_obsidian_directory(&full_path, &next_relative, results)?;
+            traverse_obsidian_directory_with_limits(
+                &full_path,
+                &next_relative,
+                depth + 1,
+                max_depth,
+                max_entries,
+                results,
+            )?;
         } else if file_type.is_file() && item_name.ends_with(".md") {
             results.push(ObsidianFileInfo {
                 path: next_relative,
@@ -1837,6 +1969,21 @@ fn traverse_obsidian_directory(
     }
 
     Ok(())
+}
+
+fn traverse_obsidian_directory(
+    dir_path: &Path,
+    relative_path: &str,
+    results: &mut Vec<ObsidianFileInfo>,
+) -> Result<(), String> {
+    traverse_obsidian_directory_with_limits(
+        dir_path,
+        relative_path,
+        0,
+        MAX_OBSIDIAN_DEPTH,
+        MAX_OBSIDIAN_ENTRIES,
+        results,
+    )
 }
 
 fn obsidian_files(vault_name: &str) -> Result<Vec<ObsidianFileInfo>, String> {
@@ -1855,11 +2002,32 @@ fn obsidian_files(vault_name: &str) -> Result<Vec<ObsidianFileInfo>, String> {
     Ok(results)
 }
 
+struct OptionalHttpChannel(Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>);
+
+impl<'de, R: tauri::Runtime> tauri::ipc::CommandArg<'de, R> for OptionalHttpChannel {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'de, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        if let tauri::ipc::InvokeBody::Json(Value::Object(map)) = command.message.payload() {
+            match map.get(command.key) {
+                None | Some(Value::Null) => return Ok(Self(None)),
+                _ => {}
+            }
+        }
+        tauri::ipc::Channel::<tauri::ipc::InvokeResponseBody>::from_command(command)
+            .map(|channel| Self(Some(channel)))
+    }
+}
+
 #[tauri::command]
 async fn start_http_request(
     window: Window,
     request: NativeHttpRequest,
+    on_event: OptionalHttpChannel,
 ) -> Result<NativeHttpResponseStart, String> {
+    let on_event = on_event.0;
+    #[cfg(target_os = "android")]
+    let _ = on_event;
     let request_id_str = if request.request_id.trim().is_empty() {
         Uuid::new_v4().to_string()
     } else {
@@ -1922,8 +2090,6 @@ async fn start_http_request(
         if !decoded.is_empty() {
             builder = builder.body(decoded);
         }
-    } else if let Some(body) = request.body.filter(|bytes| !bytes.is_empty()) {
-        builder = builder.body(body);
     }
 
     if abort_handle.is_aborted() {
@@ -1961,15 +2127,31 @@ async fn start_http_request(
 
     let task_window = window.clone();
     let task_request_id = request_id.clone();
+    let task_abort = abort_handle.clone();
+    #[cfg(not(target_os = "android"))]
+    let task_channel = on_event.map(Arc::new);
     tauri::async_runtime::spawn(async move {
         http_delivery::pump_microbatched_stream(
             response.bytes_stream(),
-            &abort_handle,
+            &task_abort,
             |chunk, done, error| {
                 let win = task_window.clone();
                 let req_id = task_request_id.clone();
+                let abort = task_abort.clone();
+                #[cfg(not(target_os = "android"))]
+                let ch = task_channel.clone();
                 async move {
-                    emit_native_http_chunk(&win, &req_id, chunk, done, error).await;
+                    emit_native_http_chunk(
+                        &win,
+                        &req_id,
+                        &abort,
+                        #[cfg(not(target_os = "android"))]
+                        ch.as_deref(),
+                        chunk,
+                        done,
+                        error,
+                    )
+                    .await;
                 }
             },
         )
@@ -2017,22 +2199,55 @@ fn ensure_webdav_success(response: reqwest::Response) -> Result<reqwest::Respons
     Ok(response)
 }
 
-async fn upload_webdav_file(
-    config: &BackupWebDavConfig,
-    archive_path: &Path,
-    content_length: u64,
-) -> Result<String, String> {
-    if content_length > MAX_WEBDAV_ARCHIVE_BYTES {
-        return Err(String::from(
-            "WebDAV backup archive exceeds maximum supported size",
-        ));
+struct WebDavUploadError {
+    message: String,
+    retryable: bool,
+}
+
+impl WebDavUploadError {
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
     }
+
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+}
+
+fn is_permanent_webdav_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        400 | 401 | 403 | 405 | 413 | 414 | 415 | 501
+    )
+}
+
+fn resolve_webdav_upload_file_name(config: &BackupWebDavConfig) -> Result<&str, String> {
     let raw_file_name = config
         .file_name
         .as_deref()
         .filter(|file_name| !file_name.trim().is_empty())
         .unwrap_or("lich13studio-backup.zip");
-    let safe_name = validate_safe_backup_file_name(raw_file_name)?;
+    validate_safe_backup_file_name(raw_file_name)
+}
+
+async fn upload_webdav_file_once(
+    config: &BackupWebDavConfig,
+    archive_path: &Path,
+    content_length: u64,
+) -> Result<String, WebDavUploadError> {
+    if content_length > MAX_WEBDAV_ARCHIVE_BYTES {
+        return Err(WebDavUploadError::permanent(
+            "WebDAV backup archive exceeds maximum supported size",
+        ));
+    }
+    let safe_name =
+        resolve_webdav_upload_file_name(config).map_err(WebDavUploadError::permanent)?;
     let mut current_target = format!("{}/{}", normalize_base_url(&config.url), safe_name);
 
     for hop in 0..=net_policy::MAX_REDIRECTS {
@@ -2040,8 +2255,10 @@ async fn upload_webdav_file(
             &current_target,
             net_policy::HostPolicy::User,
         )
-        .await?;
-        let file = File::open(archive_path).map_err(|error| error.to_string())?;
+        .await
+        .map_err(WebDavUploadError::transient)?;
+        let file = File::open(archive_path)
+            .map_err(|error| WebDavUploadError::permanent(error.to_string()))?;
         let body_stream = futures_util::stream::unfold(Some(file), |reader_opt| async move {
             let mut reader = reader_opt?;
             let chunk_res = tauri::async_runtime::spawn_blocking(
@@ -2095,7 +2312,7 @@ async fn upload_webdav_file(
             .body(reqwest::Body::wrap_stream(body_stream))
             .send()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| WebDavUploadError::transient(error.to_string()))?;
 
         let status = response.status();
         if status.is_success() {
@@ -2103,30 +2320,96 @@ async fn upload_webdav_file(
         }
         if matches!(status.as_u16(), 301 | 302 | 307 | 308) {
             if hop == net_policy::MAX_REDIRECTS {
-                return Err(String::from("Too many redirects"));
+                return Err(WebDavUploadError::permanent("Too many redirects"));
             }
             let location_str = response
                 .headers()
                 .get(LOCATION)
-                .ok_or_else(|| format!("WebDAV redirect {} missing Location header", status))?
+                .ok_or_else(|| {
+                    WebDavUploadError::permanent(format!(
+                        "WebDAV redirect {} missing Location header",
+                        status
+                    ))
+                })?
                 .to_str()
-                .map_err(|_| String::from("Invalid WebDAV redirect Location header"))?;
+                .map_err(|_| {
+                    WebDavUploadError::permanent("Invalid WebDAV redirect Location header")
+                })?;
             let joined = parsed_target
                 .join(location_str)
-                .map_err(|_| String::from("Invalid WebDAV redirect URL"))?;
+                .map_err(|_| WebDavUploadError::permanent("Invalid WebDAV redirect URL"))?;
             let validated = net_policy::validate_redirect_hop(
                 &parsed_target,
                 joined.as_str(),
                 net_policy::HostPolicy::User,
-            )?;
+            )
+            .map_err(WebDavUploadError::permanent)?;
             current_target = validated.to_string();
             continue;
         }
 
-        return ensure_webdav_success(response).map(|_| current_target);
+        return ensure_webdav_success(response)
+            .map(|_| current_target)
+            .map_err(|message| {
+                if is_permanent_webdav_status(status) {
+                    WebDavUploadError::permanent(message)
+                } else {
+                    WebDavUploadError::transient(message)
+                }
+            });
     }
 
-    Err(String::from("Too many redirects"))
+    Err(WebDavUploadError::permanent("Too many redirects"))
+}
+
+#[cfg(test)]
+async fn upload_webdav_file(
+    config: &BackupWebDavConfig,
+    archive_path: &Path,
+    content_length: u64,
+) -> Result<String, String> {
+    upload_webdav_file_once(config, archive_path, content_length)
+        .await
+        .map_err(|error| error.message)
+}
+
+fn webdav_retry_backoff(attempt_index: u8) -> Duration {
+    let secs = (1u64 << attempt_index.min(4))
+        .saturating_mul(10)
+        .saturating_sub(3);
+    Duration::from_secs(secs)
+}
+
+async fn upload_webdav_file_with_retry<F>(
+    config: &BackupWebDavConfig,
+    archive_path: &Path,
+    content_length: u64,
+    max_attempts: u8,
+    backoff_for_attempt: F,
+) -> Result<String, String>
+where
+    F: Fn(u8) -> Duration,
+{
+    let attempts = max_attempts.clamp(1, 4);
+    let mut last_error = String::from("WebDAV upload failed");
+    for attempt in 0..attempts {
+        match upload_webdav_file_once(config, archive_path, content_length).await {
+            Ok(target) => return Ok(target),
+            Err(error) => {
+                last_error = error.message;
+                if !error.retryable {
+                    return Err(last_error);
+                }
+                if attempt + 1 < attempts {
+                    let delay = backoff_for_attempt(attempt);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 async fn download_webdav_to_file(
@@ -2189,23 +2472,23 @@ async fn download_webdav_to_file(
         }
         pending_batch.extend_from_slice(&bytes);
         if pending_batch.len() >= WEBDAV_DOWNLOAD_BATCH_BYTES {
-            let batch_to_write = std::mem::replace(
-                &mut pending_batch,
-                Vec::with_capacity(WEBDAV_DOWNLOAD_BATCH_BYTES),
-            );
+            let mut batch_to_write = std::mem::take(&mut pending_batch);
             let mut current_writer = writer_opt
                 .take()
                 .ok_or_else(|| String::from("WebDAV download writer unavailable"))?;
-            current_writer =
-                tauri::async_runtime::spawn_blocking(move || -> Result<BufWriter<File>, String> {
+            let (returned_writer, returned_batch) = tauri::async_runtime::spawn_blocking(
+                move || -> Result<(BufWriter<File>, Vec<u8>), String> {
                     current_writer
                         .write_all(&batch_to_write)
                         .map_err(|error| error.to_string())?;
-                    Ok(current_writer)
-                })
-                .await
-                .map_err(|_| String::from("WebDAV download write task failed"))??;
-            writer_opt = Some(current_writer);
+                    batch_to_write.clear();
+                    Ok((current_writer, batch_to_write))
+                },
+            )
+            .await
+            .map_err(|_| String::from("WebDAV download write task failed"))??;
+            writer_opt = Some(returned_writer);
+            pending_batch = returned_batch;
         }
     }
 
@@ -2297,6 +2580,32 @@ fn parse_webdav_listing(xml: &str) -> Result<Vec<RemoteBackupFileInfo>, String> 
     Ok(files)
 }
 
+async fn read_bounded_bytes(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    size_error: &str,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(size_error.to_string());
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(size_error.to_string());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
 async fn list_webdav(config: &BackupWebDavConfig) -> Result<Vec<RemoteBackupFileInfo>, String> {
     let client = webdav_client(config).await?;
     let target = normalize_base_url(&config.url);
@@ -2323,23 +2632,12 @@ async fn list_webdav(config: &BackupWebDavConfig) -> Result<Vec<RemoteBackupFile
     const MAX_WEBDAV_PROPFIND_BYTES: usize = 16 * 1024 * 1024;
     let mut response =
         ensure_webdav_success(request.send().await.map_err(|error| error.to_string())?)?;
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_WEBDAV_PROPFIND_BYTES as u64)
-    {
-        return Err(String::from(
-            "WebDAV directory listing exceeds maximum supported size",
-        ));
-    }
-    let mut raw_xml = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if raw_xml.len().saturating_add(chunk.len()) > MAX_WEBDAV_PROPFIND_BYTES {
-            return Err(String::from(
-                "WebDAV directory listing exceeds maximum supported size",
-            ));
-        }
-        raw_xml.extend_from_slice(&chunk);
-    }
+    let raw_xml = read_bounded_bytes(
+        &mut response,
+        MAX_WEBDAV_PROPFIND_BYTES,
+        "WebDAV directory listing exceeds maximum supported size",
+    )
+    .await?;
     let payload =
         String::from_utf8(raw_xml).map_err(|_| String::from("Invalid UTF-8 in WebDAV listing"))?;
     parse_webdav_listing(&payload)
@@ -2383,8 +2681,40 @@ async fn delete_webdav(config: &BackupWebDavConfig, file_name: &str) -> Result<b
     Ok(true)
 }
 
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
 fn format_system_time(time: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let (secs, millis) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(dur) => (dur.as_secs() as i64, dur.subsec_millis()),
+        Err(err) => {
+            let dur = err.duration();
+            let sub_millis = dur.subsec_millis();
+            if sub_millis == 0 {
+                (-(dur.as_secs() as i64), 0)
+            } else {
+                (-(dur.as_secs() as i64) - 1, 1000 - sub_millis)
+            }
+        }
+    };
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 fn config_dir() -> Result<PathBuf, String> {
@@ -2804,20 +3134,26 @@ async fn fetch_latest_update_info(
     current_version: &str,
     platform: &str,
 ) -> Result<AppUpdateInfo, String> {
+    const MAX_GITHUB_RELEASE_BYTES: usize = 2 * 1024 * 1024;
     let (target, client) =
         net_policy::guarded_http_client(GITHUB_LATEST_RELEASE_API_URL, net_policy::HostPolicy::App)
             .await?;
-    let release = client
+    let mut response = client
         .get(target)
         .header(USER_AGENT, "lich13studio")
         .send()
         .await
         .map_err(|error| error.to_string())?
         .error_for_status()
-        .map_err(|error| error.to_string())?
-        .json::<GitHubLatestRelease>()
-        .await
         .map_err(|error| error.to_string())?;
+    let raw = read_bounded_bytes(
+        &mut response,
+        MAX_GITHUB_RELEASE_BYTES,
+        "GitHub release metadata exceeds maximum supported size",
+    )
+    .await?;
+    let release: GitHubLatestRelease =
+        serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
 
     Ok(build_app_update_info(current_version, platform, release))
 }
@@ -2903,22 +3239,218 @@ fn resources_dir() -> Result<PathBuf, String> {
     })
 }
 
+const MAX_BACKUP_JSON_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_BACKUP_DATA_UNCOMPRESSED_BYTES: u64 = MAX_WEBDAV_ARCHIVE_BYTES;
+const MAX_BACKUP_TOTAL_ENTRIES: usize = 50_000;
+
+#[derive(Clone, Copy, Debug)]
+struct BackupArchiveLimits {
+    max_json_bytes: u64,
+    max_data_bytes: u64,
+    max_entries: usize,
+}
+
+impl Default for BackupArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_json_bytes: MAX_BACKUP_JSON_BYTES,
+            max_data_bytes: MAX_BACKUP_DATA_UNCOMPRESSED_BYTES,
+            max_entries: MAX_BACKUP_TOTAL_ENTRIES,
+        }
+    }
+}
+
 fn zip_file_options() -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .unix_permissions(0o644)
 }
 
+fn is_precompressed_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "pdf"
+            | "woff"
+            | "woff2"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+            | "apk"
+            | "dmg"
+            | "lich13backup"
+    )
+}
+
+fn zip_file_options_for_path(path: &Path) -> SimpleFileOptions {
+    let method = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .filter(|ext| is_precompressed_extension(ext))
+        .map(|_| CompressionMethod::Stored)
+        .unwrap_or(CompressionMethod::Deflated);
+    SimpleFileOptions::default()
+        .compression_method(method)
+        .unix_permissions(0o644)
+}
+
+fn normalize_lexical_components(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn normalize_path_with_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| error.to_string())?
+            .join(path)
+    };
+    let lexical = normalize_lexical_components(&absolute);
+    if let Ok(canonical) = lexical.canonicalize() {
+        return Ok(canonical);
+    }
+    let mut existing = lexical.as_path();
+    let mut suffix: Vec<&OsStr> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name);
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(normalize_lexical_components(&resolved))
+}
+
+fn validate_backup_output_path(
+    target_path: &Path,
+    data_root: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let absolute_target = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| error.to_string())?
+            .join(target_path)
+    };
+    if let Ok(meta) = fs::symlink_metadata(&absolute_target) {
+        if meta.file_type().is_symlink() {
+            return Err(String::from("Backup output path cannot be a symbolic link"));
+        }
+    }
+    let normalized_data = normalize_path_with_existing_ancestor(data_root)?;
+    if let Some(raw_parent) = absolute_target.parent() {
+        if let Ok(canonical_parent) = raw_parent.canonicalize() {
+            if canonical_parent == normalized_data || canonical_parent.starts_with(&normalized_data)
+            {
+                return Err(String::from(
+                    "Backup output path cannot be inside application Data directory",
+                ));
+            }
+        }
+    }
+    let lexical_target = normalize_lexical_components(&absolute_target);
+    if let Ok(meta) = fs::symlink_metadata(&lexical_target) {
+        if meta.file_type().is_symlink() {
+            return Err(String::from("Backup output path cannot be a symbolic link"));
+        }
+    }
+    let raw_parent = lexical_target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| String::from("Invalid backup file path"))?;
+    let file_name = lexical_target
+        .file_name()
+        .ok_or_else(|| String::from("Invalid backup file path"))?;
+    let normalized_parent = normalize_path_with_existing_ancestor(raw_parent)?;
+    if normalized_parent == normalized_data || normalized_parent.starts_with(&normalized_data) {
+        return Err(String::from(
+            "Backup output path cannot be inside application Data directory",
+        ));
+    }
+    let resolved_target = normalized_parent.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&resolved_target) {
+        if meta.file_type().is_symlink() {
+            return Err(String::from("Backup output path cannot be a symbolic link"));
+        }
+    }
+    let normalized_target = normalize_path_with_existing_ancestor(&resolved_target)?;
+    if normalized_target == normalized_data || normalized_target.starts_with(&normalized_data) {
+        return Err(String::from(
+            "Backup output path cannot be inside application Data directory",
+        ));
+    }
+    Ok((normalized_parent, resolved_target))
+}
+
 fn add_directory_to_zip<W: Write + Seek>(
     zip: &mut ZipWriter<W>,
     source_dir: &Path,
     archive_root: &str,
+    limits: BackupArchiveLimits,
+    entry_count: &mut usize,
+    total_data_bytes: &mut u64,
 ) -> Result<(), String> {
     if !source_dir.exists() {
         return Ok(());
     }
 
     let root_prefix = archive_root.trim_end_matches('/');
+    *entry_count = entry_count.saturating_add(1);
+    if *entry_count > limits.max_entries {
+        return Err(String::from("Backup archive exceeds maximum entry count"));
+    }
     zip.add_directory(format!("{root_prefix}/"), zip_file_options())
         .map_err(|error| error.to_string())?;
 
@@ -2927,6 +3459,9 @@ fn add_directory_to_zip<W: Write + Seek>(
         base_dir: &Path,
         current_dir: &Path,
         root_prefix: &str,
+        limits: BackupArchiveLimits,
+        entry_count: &mut usize,
+        total_data_bytes: &mut u64,
     ) -> Result<(), String> {
         let mut entries: Vec<_> = fs::read_dir(current_dir)
             .map_err(|error| error.to_string())?
@@ -2948,23 +3483,55 @@ fn add_directory_to_zip<W: Write + Seek>(
                 relative.to_string_lossy().replace('\\', "/")
             );
             if file_type.is_dir() {
+                *entry_count = entry_count.saturating_add(1);
+                if *entry_count > limits.max_entries {
+                    return Err(String::from("Backup archive exceeds maximum entry count"));
+                }
                 zip.add_directory(
                     format!("{}/", archive_path.trim_end_matches('/')),
                     zip_file_options(),
                 )
                 .map_err(|error| error.to_string())?;
-                visit_dir(zip, base_dir, &path, root_prefix)?;
+                visit_dir(
+                    zip,
+                    base_dir,
+                    &path,
+                    root_prefix,
+                    limits,
+                    entry_count,
+                    total_data_bytes,
+                )?;
             } else if file_type.is_file() {
-                zip.start_file(archive_path, zip_file_options())
+                *entry_count = entry_count.saturating_add(1);
+                if *entry_count > limits.max_entries {
+                    return Err(String::from("Backup archive exceeds maximum entry count"));
+                }
+                zip.start_file(archive_path, zip_file_options_for_path(&path))
                     .map_err(|error| error.to_string())?;
-                let mut file = File::open(&path).map_err(|error| error.to_string())?;
-                std::io::copy(&mut file, zip).map_err(|error| error.to_string())?;
+                let file = File::open(&path).map_err(|error| error.to_string())?;
+                let remaining = limits.max_data_bytes.saturating_sub(*total_data_bytes);
+                let mut bounded = file.take(remaining.saturating_add(1));
+                let copied = std::io::copy(&mut bounded, zip).map_err(|error| error.to_string())?;
+                *total_data_bytes = total_data_bytes.saturating_add(copied);
+                if *total_data_bytes > limits.max_data_bytes {
+                    return Err(String::from(
+                        "Backup archive exceeds maximum uncompressed size",
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    visit_dir(zip, source_dir, source_dir, root_prefix)
+    visit_dir(
+        zip,
+        source_dir,
+        source_dir,
+        root_prefix,
+        limits,
+        entry_count,
+        total_data_bytes,
+    )
 }
 
 struct PrefixedVecWriter {
@@ -2975,13 +3542,27 @@ struct PrefixedVecWriter {
 }
 
 impl PrefixedVecWriter {
-    fn with_prefix_zeros(prefix_len: usize, max_payload_bytes: u64) -> Self {
+    fn with_prefix_zeros_and_capacity(
+        prefix_len: usize,
+        initial_payload_capacity: usize,
+        max_payload_bytes: u64,
+    ) -> Self {
+        let bounded_cap = initial_payload_capacity
+            .min(usize::try_from(max_payload_bytes).unwrap_or(usize::MAX))
+            .min(64 * 1024 * 1024);
+        let mut buf = Vec::with_capacity(prefix_len.saturating_add(bounded_cap).saturating_add(16));
+        buf.resize(prefix_len, 0);
         Self {
-            buf: vec![0u8; prefix_len],
+            buf,
             base: prefix_len,
             pos: 0,
             max_payload_bytes,
         }
+    }
+
+    #[cfg(test)]
+    fn with_prefix_zeros(prefix_len: usize, max_payload_bytes: u64) -> Self {
+        Self::with_prefix_zeros_and_capacity(prefix_len, 0, max_payload_bytes)
     }
 
     fn into_inner(self) -> Vec<u8> {
@@ -3051,12 +3632,21 @@ impl Seek for PrefixedVecWriter {
     }
 }
 
-fn write_backup_archive<W: Write + Seek>(
+fn write_backup_archive_with_limits<W: Write + Seek>(
     writer: W,
     payload: &str,
     include_files: bool,
     data_root: &Path,
+    limits: BackupArchiveLimits,
 ) -> Result<W, String> {
+    if payload.len() as u64 > limits.max_json_bytes {
+        return Err(String::from("Backup JSON exceeds maximum supported size"));
+    }
+    let mut entry_count = 1usize;
+    if entry_count > limits.max_entries {
+        return Err(String::from("Backup archive exceeds maximum entry count"));
+    }
+    let mut total_data_bytes = 0u64;
     let mut zip = ZipWriter::new(writer);
 
     zip.start_file("data.json", zip_file_options())
@@ -3065,10 +3655,32 @@ fn write_backup_archive<W: Write + Seek>(
         .map_err(|error| error.to_string())?;
 
     if include_files {
-        add_directory_to_zip(&mut zip, data_root, "Data")?;
+        add_directory_to_zip(
+            &mut zip,
+            data_root,
+            "Data",
+            limits,
+            &mut entry_count,
+            &mut total_data_bytes,
+        )?;
     }
 
     zip.finish().map_err(|error| error.to_string())
+}
+
+fn write_backup_archive<W: Write + Seek>(
+    writer: W,
+    payload: &str,
+    include_files: bool,
+    data_root: &Path,
+) -> Result<W, String> {
+    write_backup_archive_with_limits(
+        writer,
+        payload,
+        include_files,
+        data_root,
+        BackupArchiveLimits::default(),
+    )
 }
 
 fn create_prefixed_backup_archive_bytes_with_limit(
@@ -3078,8 +3690,13 @@ fn create_prefixed_backup_archive_bytes_with_limit(
     data_root: &Path,
     max_payload_bytes: u64,
 ) -> Result<Vec<u8>, String> {
+    let initial_cap = payload.len() / 2 + 4096;
     let writer = write_backup_archive(
-        PrefixedVecWriter::with_prefix_zeros(prefix_len, max_payload_bytes),
+        PrefixedVecWriter::with_prefix_zeros_and_capacity(
+            prefix_len,
+            initial_cap,
+            max_payload_bytes,
+        ),
         payload,
         include_files,
         data_root,
@@ -3173,14 +3790,15 @@ fn write_backup_archive_to_file(
     include_files: bool,
     data_root: &Path,
 ) -> Result<(), String> {
-    let parent = file_path
-        .parent()
-        .ok_or_else(|| String::from("Invalid backup file path"))?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    cleanup_stale_backup_temp_files(parent, Duration::from_secs(3600));
+    let (parent, resolved_target) = validate_backup_output_path(file_path, data_root)?;
+    fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
+    cleanup_stale_backup_temp_files(&parent, Duration::from_secs(3600));
     let temp_name = format!(
         ".{}.tmp-{}",
-        file_path.file_name().unwrap_or_default().to_string_lossy(),
+        resolved_target
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
         Uuid::new_v4()
     );
     let temp_path = parent.join(temp_name);
@@ -3195,7 +3813,7 @@ fn write_backup_archive_to_file(
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    if let Err(error) = fs::rename(&temp_path, file_path) {
+    if let Err(error) = fs::rename(&temp_path, &resolved_target) {
         let _ = fs::remove_file(&temp_path);
         return Err(error.to_string());
     }
@@ -3619,22 +4237,27 @@ fn finish_backup_restore_in_dir(app_data_root: &Path, commit: bool) -> Result<()
 }
 
 #[tauri::command]
-fn get_pending_restore_id() -> Result<Option<String>, String> {
-    let pending = PENDING_BACKUP_RESTORE
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| "Restore lock unavailable")?;
-    if let Some(active) = pending.as_ref() {
-        return Ok(Some(active.restore_id.clone()));
+async fn get_pending_restore_id() -> Result<Option<String>, String> {
+    {
+        let pending = PENDING_BACKUP_RESTORE
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| String::from("Restore lock unavailable"))?;
+        if let Some(active) = pending.as_ref() {
+            return Ok(Some(active.restore_id.clone()));
+        }
     }
-    drop(pending);
-    let app_root = app_data_dir()?;
-    Ok(read_pending_restore_marker(&app_root).map(|marker| marker.previous_dir_name))
+    tauri::async_runtime::spawn_blocking(|| {
+        let app_root = app_data_dir()?;
+        Ok(read_pending_restore_marker(&app_root).map(|marker| marker.previous_dir_name))
+    })
+    .await
+    .map_err(|_| String::from("Pending restore lookup task failed"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct ExtractedBackupArchive {
+pub(crate) struct ExtractedBackupArchive {
     payload: String,
     restore_id: Option<String>,
 }
@@ -3675,12 +4298,34 @@ async fn finish_backup_restore(commit: bool, restore_id: Option<String>) -> Resu
         .map_err(|_| String::from("Finish backup restore task failed"))?
 }
 
-fn recover_and_cleanup_storage_in_dir(
+#[derive(Debug, Default)]
+struct StorageRecoveryPlan {
+    deferred_restore: Option<ActivePendingRestore>,
+    dirs_to_remove: Vec<PathBuf>,
+    files_to_remove: Vec<PathBuf>,
+}
+
+impl StorageRecoveryPlan {
+    fn has_cleanup_work(&self) -> bool {
+        !self.dirs_to_remove.is_empty() || !self.files_to_remove.is_empty()
+    }
+
+    fn execute_cleanup(self) {
+        for dir in self.dirs_to_remove {
+            let _ = fs::remove_dir_all(dir);
+        }
+        for file in self.files_to_remove {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
+fn plan_storage_recovery_in_dir(
     app_data_root: &Path,
     cache_root: Option<&Path>,
     stale_tmp_max_age: Duration,
-) -> Result<Option<ActivePendingRestore>, String> {
-    let mut deferred_restore: Option<ActivePendingRestore> = None;
+) -> Result<StorageRecoveryPlan, String> {
+    let mut plan = StorageRecoveryPlan::default();
 
     if app_data_root.exists() {
         let raw_data_dir = app_data_root.join("Data");
@@ -3700,7 +4345,7 @@ fn recover_and_cleanup_storage_in_dir(
                 } else {
                     // Data/ exists alongside .restore-pending.json: defer commit vs. rollback until
                     // startup reconciles against IndexedDB's committed restoreId.
-                    deferred_restore = Some(active_restore_from_marker(app_data_root, marker));
+                    plan.deferred_restore = Some(active_restore_from_marker(app_data_root, marker));
                 }
             } else {
                 let _ = fs::remove_file(&marker_path);
@@ -3709,9 +4354,9 @@ fn recover_and_cleanup_storage_in_dir(
 
         let mut previous_dirs = Vec::new();
         let mut staging_dirs = Vec::new();
-        let mut stale_tmp_files = Vec::new();
         let now = SystemTime::now();
-        let protected_prev_name = deferred_restore
+        let protected_prev_name = plan
+            .deferred_restore
             .as_ref()
             .map(|pending| pending.restore_id.as_str());
 
@@ -3741,28 +4386,21 @@ fn recover_and_cleanup_storage_in_dir(
                     .map(|age| age >= stale_tmp_max_age)
                     .unwrap_or(false);
                 if is_stale {
-                    stale_tmp_files.push(path);
+                    plan.files_to_remove.push(path);
                 }
             }
         }
 
         // Fallback: If Data/ is missing and a unique restore-previous-* exists without a marker, roll it back.
-        if deferred_restore.is_none() && !raw_data_dir.exists() && previous_dirs.len() == 1 {
+        if plan.deferred_restore.is_none() && !raw_data_dir.exists() && previous_dirs.len() == 1 {
             fs::rename(&previous_dirs[0], &raw_data_dir).map_err(|error| error.to_string())?;
             previous_dirs.clear();
         }
 
-        // Purge orphan staging directories and stale temp files; only purge unprotected restore-previous-* when Data/ exists.
-        for dir in staging_dirs {
-            let _ = fs::remove_dir_all(dir);
-        }
+        // Snapshot exact stale paths for background deletion so newly created files are never swept.
+        plan.dirs_to_remove.extend(staging_dirs);
         if raw_data_dir.exists() {
-            for dir in previous_dirs {
-                let _ = fs::remove_dir_all(dir);
-            }
-        }
-        for tmp_file in stale_tmp_files {
-            let _ = fs::remove_file(tmp_file);
+            plan.dirs_to_remove.extend(previous_dirs);
         }
     }
 
@@ -3773,16 +4411,46 @@ fn recover_and_cleanup_storage_in_dir(
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_dir() {
-                        let _ = fs::remove_dir_all(path);
+                        plan.dirs_to_remove.push(path);
                     } else {
-                        let _ = fs::remove_file(path);
+                        plan.files_to_remove.push(path);
+                    }
+                }
+            }
+        }
+        let artifacts_dir = cache_dir.join("artifacts");
+        if artifacts_dir.exists() {
+            let now = SystemTime::now();
+            if let Ok(entries) = fs::read_dir(&artifacts_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|modified| now.duration_since(modified).ok())
+                        .is_some_and(|age| age >= stale_tmp_max_age);
+                    if is_stale && path.is_file() {
+                        plan.files_to_remove.push(path);
                     }
                 }
             }
         }
     }
 
-    Ok(deferred_restore)
+    Ok(plan)
+}
+
+#[cfg(test)]
+fn recover_and_cleanup_storage_in_dir(
+    app_data_root: &Path,
+    cache_root: Option<&Path>,
+    stale_tmp_max_age: Duration,
+) -> Result<Option<ActivePendingRestore>, String> {
+    let mut plan = plan_storage_recovery_in_dir(app_data_root, cache_root, stale_tmp_max_age)?;
+    let deferred = plan.deferred_restore.take();
+    plan.execute_cleanup();
+    Ok(deferred)
 }
 
 fn extract_backup_archive(bytes: &[u8]) -> Result<ExtractedBackupArchive, String> {
@@ -3793,7 +4461,11 @@ fn extract_backup_archive_to(
     bytes: &[u8],
     data_root: &Path,
 ) -> Result<ExtractedBackupArchive, String> {
-    extract_backup_archive_from_reader(Cursor::new(bytes), data_root)
+    extract_backup_archive_from_reader_with_limits(
+        Cursor::new(bytes),
+        data_root,
+        BackupArchiveLimits::default(),
+    )
 }
 
 fn extract_backup_archive_from_file(
@@ -3801,12 +4473,17 @@ fn extract_backup_archive_from_file(
     data_root: &Path,
 ) -> Result<ExtractedBackupArchive, String> {
     let file = File::open(archive_path).map_err(|_| String::from("Invalid backup archive"))?;
-    extract_backup_archive_from_reader(BufReader::new(file), data_root)
+    extract_backup_archive_from_reader_with_limits(
+        BufReader::new(file),
+        data_root,
+        BackupArchiveLimits::default(),
+    )
 }
 
-fn extract_backup_archive_from_reader<R: Read + Seek>(
+fn extract_backup_archive_from_reader_with_limits<R: Read + Seek>(
     reader: R,
     data_root: &Path,
+    limits: BackupArchiveLimits,
 ) -> Result<ExtractedBackupArchive, String> {
     let mut pending = PENDING_BACKUP_RESTORE
         .get_or_init(Default::default)
@@ -3817,13 +4494,19 @@ fn extract_backup_archive_from_reader<R: Read + Seek>(
         return Err("A backup restore is already active".into());
     }
     let mut archive = ZipArchive::new(reader).map_err(|_| "Invalid backup archive")?;
+    if archive.len() > limits.max_entries {
+        return Err(String::from("Backup archive exceeds maximum entry count"));
+    }
     let mut payload = String::new();
     archive
         .by_name("data.json")
         .map_err(|_| "Backup archive missing data.json")?
-        .take(512 * 1024 * 1024)
+        .take(limits.max_json_bytes.saturating_add(1))
         .read_to_string(&mut payload)
         .map_err(|_| "Invalid backup data")?;
+    if payload.len() as u64 > limits.max_json_bytes {
+        return Err(String::from("Backup JSON exceeds maximum supported size"));
+    }
     validate_backup_payload(&payload)?;
     let previous_dir_name = format!("restore-previous-{}", Uuid::new_v4());
     let staging = parent.join(format!("restore-staging-{}", Uuid::new_v4()));
@@ -3831,8 +4514,9 @@ fn extract_backup_archive_from_reader<R: Read + Seek>(
     fs::create_dir_all(&staging).map_err(|_| "Cannot stage backup")?;
     let result = (|| -> Result<bool, String> {
         let mut has_data = false;
+        let mut total_extracted_bytes = 0u64;
         for index in 0..archive.len() {
-            let mut file = archive
+            let file = archive
                 .by_index(index)
                 .map_err(|_| "Damaged backup entry")?;
             let path = file.enclosed_name().ok_or("Unsafe backup path")?;
@@ -3854,8 +4538,19 @@ fn extract_backup_archive_from_reader<R: Read + Seek>(
             if let Some(parent) = output_path.parent() {
                 fs::create_dir_all(parent).map_err(|_| "Cannot stage directory")?;
             }
-            let mut output = File::create(&output_path).map_err(|_| "Cannot stage file")?;
-            std::io::copy(&mut file, &mut output).map_err(|_| "Damaged backup file")?;
+            let output = File::create(&output_path).map_err(|_| "Cannot stage file")?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, output);
+            let remaining = limits.max_data_bytes.saturating_sub(total_extracted_bytes);
+            let mut bounded = file.take(remaining.saturating_add(1));
+            let copied =
+                std::io::copy(&mut bounded, &mut writer).map_err(|_| "Damaged backup file")?;
+            writer.flush().map_err(|_| "Cannot stage file")?;
+            total_extracted_bytes = total_extracted_bytes.saturating_add(copied);
+            if total_extracted_bytes > limits.max_data_bytes {
+                return Err(String::from(
+                    "Backup archive exceeds maximum uncompressed size",
+                ));
+            }
         }
         Ok(has_data)
     })();
@@ -3957,14 +4652,17 @@ async fn export_portable_backup_archive(
             };
             let target_for_write = file_path.clone();
             tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+                let data_root = data_dir()?;
+                let (_, validated_target) =
+                    validate_backup_output_path(&target_for_write, &data_root)?;
                 let mut prefixed = create_prefixed_backup_archive_bytes(
                     backup_crypto::HEADER_LEN,
                     &validated_payload,
                     include_files,
-                    &data_dir()?,
+                    &data_root,
                 )?;
                 backup_crypto::encrypt_prefixed_in_place(&mut prefixed, &zeroized)?;
-                write_bytes_to_file_atomically(&target_for_write, &prefixed)
+                write_bytes_to_file_atomically(&validated_target, &prefixed)
             })
             .await
             .map_err(|_| String::from("Backup archive task failed"))??;
@@ -4126,8 +4824,10 @@ async fn clear_attachments() -> Result<u64, String> {
 fn encode_png(image: image::RgbaImage) -> Result<Vec<u8>, String> {
     let (width, height) = image.dimensions();
     let rgba = image.into_raw();
-    let mut cursor = Cursor::new(Vec::new());
-    let encoder = PngEncoder::new(&mut cursor);
+    let initial_cap = ((width as usize).saturating_mul(height as usize)).min(4 * 1024 * 1024);
+    let mut cursor = Cursor::new(Vec::with_capacity(initial_cap));
+    let encoder =
+        PngEncoder::new_with_quality(&mut cursor, CompressionType::Fast, FilterType::Adaptive);
 
     encoder
         .write_image(&rgba, width, height, ColorType::Rgba8.into())
@@ -4142,53 +4842,63 @@ fn capture_windows() -> Result<Vec<CaptureWindowInfo>, String> {
     let mut windows = Vec::new();
 
     for window in CaptureWindow::all().map_err(|error| error.to_string())? {
-        let title = window.title().map_err(|error| error.to_string())?;
-        let title = title.trim().to_string();
+        let Ok(raw_title) = window.title() else {
+            continue;
+        };
+        let title = raw_title.trim().to_string();
         if title.is_empty() {
             continue;
         }
 
-        let app_name = window.app_name().map_err(|error| error.to_string())?;
+        let Ok(app_name) = window.app_name() else {
+            continue;
+        };
         if app_name.eq_ignore_ascii_case(APP_NAME) {
             continue;
         }
 
-        let pid = window.pid().map_err(|error| error.to_string())?;
+        let Ok(pid) = window.pid() else {
+            continue;
+        };
         if pid == current_pid {
             continue;
         }
 
-        let width = window.width().map_err(|error| error.to_string())?;
-        let height = window.height().map_err(|error| error.to_string())?;
+        let (Ok(width), Ok(height)) = (window.width(), window.height()) else {
+            continue;
+        };
         if width == 0 || height == 0 {
             continue;
         }
 
-        let is_minimized = window.is_minimized().map_err(|error| error.to_string())?;
+        let Ok(is_minimized) = window.is_minimized() else {
+            continue;
+        };
         if is_minimized {
             continue;
         }
 
+        let Ok(id) = window.id() else {
+            continue;
+        };
+        let is_focused = window.is_focused().unwrap_or(false);
+
         windows.push(CaptureWindowInfo {
-            id: window.id().map_err(|error| error.to_string())?,
+            id,
             app_name,
             title,
             width,
             height,
-            is_focused: window.is_focused().map_err(|error| error.to_string())?,
+            is_focused,
         });
     }
 
-    windows.sort_by(|left, right| {
-        right
-            .is_focused
-            .cmp(&left.is_focused)
-            .then_with(|| {
-                left.app_name
-                    .to_lowercase()
-                    .cmp(&right.app_name.to_lowercase())
-            })
-            .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+    windows.sort_by_cached_key(|window| {
+        (
+            !window.is_focused,
+            window.app_name.to_lowercase(),
+            window.title.to_lowercase(),
+        )
     });
 
     Ok(windows)
@@ -4260,8 +4970,13 @@ fn get_device_type() -> String {
 }
 
 #[tauri::command]
-fn get_hostname() -> String {
-    system_hostname()
+async fn get_hostname() -> String {
+    if let Some(cached) = CACHED_SYSTEM_HOSTNAME.get() {
+        return cached.clone();
+    }
+    tauri::async_runtime::spawn_blocking(system_hostname)
+        .await
+        .unwrap_or_else(|_| String::from("unknown"))
 }
 
 #[tauri::command]
@@ -4273,14 +4988,17 @@ async fn set_runtime_setting(key: String, value: bool) -> Result<RuntimeSettings
 
 #[tauri::command]
 #[cfg(not(target_os = "android"))]
-fn set_launch_on_boot(enabled: bool) -> Result<bool, String> {
-    if enabled {
-        enable_auto_launch()?;
-    } else {
-        disable_auto_launch()?;
-    }
-
-    Ok(enabled)
+async fn set_launch_on_boot(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            enable_auto_launch()?;
+        } else {
+            disable_auto_launch()?;
+        }
+        Ok(enabled)
+    })
+    .await
+    .map_err(|_| String::from("Launch on boot task failed"))?
 }
 
 #[tauri::command]
@@ -4289,8 +5007,14 @@ fn is_startup_silent() -> bool {
 }
 
 #[tauri::command]
-async fn webdav_backup(payload: String, config: BackupWebDavConfig) -> Result<String, String> {
+async fn webdav_backup(
+    payload: String,
+    config: BackupWebDavConfig,
+    max_upload_attempts: Option<u8>,
+) -> Result<String, String> {
+    let _ = resolve_webdav_upload_file_name(&config)?;
     let include_files = !config.skip_backup_file.unwrap_or(false);
+    let attempts = max_upload_attempts.unwrap_or(1).clamp(1, 4);
     let app_root = app_data_dir()?;
     fs::create_dir_all(&app_root).map_err(|error| error.to_string())?;
     let temp_path = app_root.join(format!(".webdav-upload.tmp-{}", Uuid::new_v4()));
@@ -4310,7 +5034,14 @@ async fn webdav_backup(payload: String, config: BackupWebDavConfig) -> Result<St
     .await
     .map_err(|_| String::from("Backup archive task failed"))??;
 
-    upload_webdav_file(&config, &temp_path, content_length).await
+    upload_webdav_file_with_retry(
+        &config,
+        &temp_path,
+        content_length,
+        attempts,
+        webdav_retry_backoff,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -4336,6 +5067,202 @@ async fn pick_folder() -> Result<Option<String>, String> {
     Ok(handle.map(|path| path.path().display().to_string()))
 }
 
+#[cfg(not(target_os = "android"))]
+static PICKED_BACKUP_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(not(target_os = "android"))]
+fn picked_backup_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    PICKED_BACKUP_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn register_picked_backup_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| String::from("Backup file not found"))?;
+    let mut guard = picked_backup_paths()
+        .lock()
+        .map_err(|_| String::from("picked backup path lock poisoned"))?;
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(canonical.clone());
+    Ok(canonical)
+}
+
+#[cfg(not(target_os = "android"))]
+fn is_picked_backup_path(canonical: &Path) -> bool {
+    picked_backup_paths()
+        .lock()
+        .map(|guard| guard.contains(canonical))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+#[cfg(not(target_os = "android"))]
+async fn pick_backup_file() -> Result<Option<String>, String> {
+    let _dialog_guard = NativeDialogFocusGuard::enter();
+    let handle = rfd::AsyncFileDialog::new()
+        .add_filter("Backup", &["zip", "lich13backup", "bak", "json"])
+        .pick_file()
+        .await;
+    match handle {
+        Some(path) => {
+            let picked = path.path().to_path_buf();
+            let registered =
+                tauri::async_runtime::spawn_blocking(move || register_picked_backup_path(&picked))
+                    .await
+                    .map_err(|_| String::from("Backup picker registration failed"))??;
+            Ok(Some(registered.display().to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+const MAX_HTML_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(not(target_os = "android"))]
+fn sanitize_html_artifact_name(file_name: Option<&str>) -> String {
+    let raw = file_name
+        .unwrap_or("artifacts-preview.html")
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("artifacts-preview.html");
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        String::from("artifacts-preview.html")
+    } else if trimmed.to_ascii_lowercase().ends_with(".html")
+        || trimmed.to_ascii_lowercase().ends_with(".htm")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.html")
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn stage_html_artifact_in_dir(
+    artifacts_dir: &Path,
+    html: &str,
+    file_name: Option<&str>,
+    max_age: Duration,
+) -> Result<PathBuf, String> {
+    if html.len() > MAX_HTML_ARTIFACT_BYTES {
+        return Err(String::from("HTML artifact exceeds maximum supported size"));
+    }
+    fs::create_dir_all(artifacts_dir).map_err(|error| error.to_string())?;
+    let now = SystemTime::now();
+    if let Ok(entries) = fs::read_dir(artifacts_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if is_stale {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let safe_name = sanitize_html_artifact_name(file_name);
+    let target = artifacts_dir.join(format!("{}-{safe_name}", Uuid::new_v4().simple()));
+    fs::write(&target, html.as_bytes()).map_err(|error| error.to_string())?;
+    target.canonicalize().map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+            && rest.len() > 4
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes.get(2), None | Some(b'\\') | Some(b'/'))
+        {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+#[cfg(not(target_os = "android"))]
+fn shell_open_path_arg(path: &Path) -> std::ffi::OsString {
+    if cfg!(target_os = "windows") {
+        if let Some(raw) = path.to_str() {
+            return std::ffi::OsString::from(strip_windows_verbatim_prefix(raw));
+        }
+    }
+    path.as_os_str().to_os_string()
+}
+
+#[tauri::command]
+#[cfg(not(target_os = "android"))]
+async fn open_html_artifact(
+    app: AppHandle,
+    html: String,
+    file_name: Option<String>,
+) -> Result<bool, String> {
+    let artifacts_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| String::from("Could not resolve cache directory"))?
+        .join("artifacts");
+    let target_path = tauri::async_runtime::spawn_blocking(move || {
+        stage_html_artifact_in_dir(
+            &artifacts_dir,
+            &html,
+            file_name.as_deref(),
+            Duration::from_secs(3600),
+        )
+    })
+    .await
+    .map_err(|_| String::from("Stage HTML artifact task failed"))??;
+
+    let target = shell_open_path_arg(&target_path);
+    let status = if cfg!(target_os = "macos") {
+        Command::new("open").arg(&target).status().await
+    } else if cfg!(target_os = "windows") {
+        hidden_command("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(&target)
+            .status()
+            .await
+    } else {
+        Command::new("xdg-open").arg(&target).status().await
+    }
+    .map_err(|error| error.to_string())?;
+
+    if !status.success() {
+        return Err(String::from("Failed to open HTML artifact in external app"));
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 async fn get_obsidian_vaults() -> Result<Vec<ObsidianVaultInfo>, String> {
     tauri::async_runtime::spawn_blocking(obsidian_vaults)
@@ -4355,7 +5282,7 @@ async fn get_obsidian_files(vault_name: String) -> Result<Vec<ObsidianFileInfo>,
 async fn open_path(path: String) -> Result<bool, String> {
     let target = match validate_open_path(&path)? {
         OpenTarget::Url(url) => url,
-        OpenTarget::Path(path) => path.into_os_string(),
+        OpenTarget::Path(path) => shell_open_path_arg(&path),
     };
 
     let status = if cfg!(target_os = "macos") {
@@ -4449,28 +5376,70 @@ async fn backup_to_local_dir(
     .map_err(|_| String::from("Local backup task failed"))?
 }
 
-const MAX_LOCAL_JSON_RESTORE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LOCAL_JSON_RESTORE_BYTES: u64 = MAX_BACKUP_JSON_BYTES;
 const MAX_ENCRYPTED_BACKUP_BYTES: u64 =
     MAX_WEBDAV_ARCHIVE_BYTES + (backup_crypto::MIN_ENCRYPTED_LEN as u64);
 
-fn restore_from_local_backup_in_dir(
-    file_name: &str,
-    base_dir: &Path,
+fn read_plain_or_gzip_backup_json<R: Read + Seek>(
+    reader: &mut R,
+    max_json_bytes: u64,
+) -> Result<String, String> {
+    let mut magic = [0u8; 2];
+    let mut header_len = 0usize;
+    while header_len < 2 {
+        let n = reader
+            .read(&mut magic[header_len..])
+            .map_err(|error| error.to_string())?;
+        if n == 0 {
+            break;
+        }
+        header_len += n;
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+
+    let mut raw = String::new();
+    if header_len == 2 && magic == [0x1f, 0x8b] {
+        GzDecoder::new(BufReader::new(reader))
+            .take(max_json_bytes.saturating_add(1))
+            .read_to_string(&mut raw)
+            .map_err(|_| String::from("Invalid backup data"))?;
+    } else {
+        reader
+            .take(max_json_bytes.saturating_add(1))
+            .read_to_string(&mut raw)
+            .map_err(|_| String::from("Invalid backup data"))?;
+    }
+
+    if raw.len() as u64 > max_json_bytes {
+        return Err(String::from(
+            "Local backup exceeds maximum in-memory restore size",
+        ));
+    }
+    validate_backup_payload(&raw)?;
+    Ok(raw)
+}
+
+fn restore_backup_from_file_path(
+    file_path: &Path,
     data_root: &Path,
     password: Option<String>,
     max_json_bytes: u64,
 ) -> Result<ExtractedBackupArchive, String> {
-    let safe_name = validate_safe_backup_file_name(file_name)?;
-    let file_path = base_dir.join(safe_name);
-    let lower_name = safe_name.to_ascii_lowercase();
+    let lower_name = file_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if lower_name.ends_with(".zip") {
-        return extract_backup_archive_from_file(&file_path, data_root);
+        return extract_backup_archive_from_file(file_path, data_root);
     }
     if lower_name.ends_with(".lich13backup") {
         let secret = password
             .filter(|value| !value.is_empty())
             .ok_or_else(|| String::from("Backup password is required"))?;
-        let mut file = File::open(&file_path).map_err(|error| error.to_string())?;
+        let mut file = File::open(file_path).map_err(|error| error.to_string())?;
         let meta = file.metadata().map_err(|error| error.to_string())?;
         if !meta.is_file() {
             return Err(String::from("Invalid encrypted backup"));
@@ -4506,7 +5475,7 @@ fn restore_from_local_backup_in_dir(
         return extract_backup_archive_to(decrypted, data_root);
     }
 
-    let file = File::open(&file_path).map_err(|error| error.to_string())?;
+    let mut file = File::open(file_path).map_err(|error| error.to_string())?;
     let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err(String::from("Invalid backup data"));
@@ -4516,20 +5485,57 @@ fn restore_from_local_backup_in_dir(
             "Local backup exceeds maximum in-memory restore size",
         ));
     }
-    let mut raw = String::new();
-    file.take(max_json_bytes.saturating_add(1))
-        .read_to_string(&mut raw)
-        .map_err(|error| error.to_string())?;
-    if raw.len() as u64 > max_json_bytes {
-        return Err(String::from(
-            "Local backup exceeds maximum in-memory restore size",
-        ));
-    }
-    validate_backup_payload(&raw)?;
+    let raw = read_plain_or_gzip_backup_json(&mut file, max_json_bytes)?;
     Ok(ExtractedBackupArchive {
         payload: raw,
         restore_id: None,
     })
+}
+
+fn restore_from_local_backup_in_dir(
+    file_name: &str,
+    base_dir: &Path,
+    data_root: &Path,
+    password: Option<String>,
+    max_json_bytes: u64,
+) -> Result<ExtractedBackupArchive, String> {
+    let safe_name = validate_safe_backup_file_name(file_name)?;
+    let file_path = base_dir.join(safe_name);
+    restore_backup_from_file_path(&file_path, data_root, password, max_json_bytes)
+}
+
+#[tauri::command]
+#[cfg(not(target_os = "android"))]
+async fn restore_backup_from_path(
+    path: String,
+    password: Option<String>,
+) -> Result<ExtractedBackupArchive, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(String::from("Invalid backup file path"));
+    }
+    let raw_path = PathBuf::from(trimmed);
+    if !raw_path.is_absolute() {
+        return Err(String::from("Backup file path must be absolute"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = raw_path
+            .canonicalize()
+            .map_err(|_| String::from("Backup file not found"))?;
+        if !is_picked_backup_path(&canonical) {
+            return Err(String::from(
+                "Backup file path must be selected via the system file picker",
+            ));
+        }
+        restore_backup_from_file_path(
+            &canonical,
+            &data_dir()?,
+            password,
+            MAX_LOCAL_JSON_RESTORE_BYTES,
+        )
+    })
+    .await
+    .map_err(|_| String::from("Backup restore task failed"))?
 }
 
 #[tauri::command]
@@ -4598,8 +5604,13 @@ fn decode_portable_backup(
     if name.ends_with(".zip") || name.ends_with(".lich13backup") {
         return extract_backup_archive_to(bytes, data_root);
     }
-    let payload =
-        String::from_utf8(bytes.to_vec()).map_err(|_| String::from("Invalid backup data"))?;
+    if bytes.len() as u64 > MAX_LOCAL_JSON_RESTORE_BYTES {
+        return Err(String::from(
+            "Local backup exceeds maximum in-memory restore size",
+        ));
+    }
+    let mut cursor = Cursor::new(bytes);
+    let payload = read_plain_or_gzip_backup_json(&mut cursor, MAX_LOCAL_JSON_RESTORE_BYTES)?;
     Ok(ExtractedBackupArchive {
         payload,
         restore_id: None,
@@ -4725,12 +5736,6 @@ fn show_startup_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 #[cfg(not(target_os = "android"))]
-fn show_mini_window(app: AppHandle) -> Result<(), String> {
-    show_mini_window_at(&app, None)
-}
-
-#[tauri::command]
-#[cfg(not(target_os = "android"))]
 fn hide_mini_window(app: AppHandle) -> Result<(), String> {
     hide_mini_window_for_app(&app)
 }
@@ -4742,18 +5747,6 @@ fn close_mini_window(app: AppHandle) -> Result<(), String> {
         mini_window.close().map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-#[tauri::command]
-#[cfg(not(target_os = "android"))]
-fn toggle_mini_window(app: AppHandle) -> Result<(), String> {
-    if let Some(mini_window) = app.get_webview_window(MINI_WINDOW_LABEL) {
-        if mini_window.is_visible().unwrap_or(false) {
-            return hide_mini_window_for_app(&app);
-        }
-    }
-
-    show_mini_window_at(&app, None)
 }
 
 #[tauri::command]
@@ -4821,17 +5814,24 @@ pub fn run() {
             }
             if let Ok(app_root) = app_data_dir() {
                 let cache_root = app.path().app_cache_dir().ok();
-                if let Ok(Some(pending_restore)) = recover_and_cleanup_storage_in_dir(
+                if let Ok(mut plan) = plan_storage_recovery_in_dir(
                     &app_root,
                     cache_root.as_deref(),
                     Duration::from_secs(3600),
                 ) {
-                    if let Ok(mut slot) =
-                        PENDING_BACKUP_RESTORE.get_or_init(Default::default).lock()
-                    {
-                        if slot.is_none() {
-                            *slot = Some(pending_restore);
+                    if let Some(pending_restore) = plan.deferred_restore.take() {
+                        if let Ok(mut slot) =
+                            PENDING_BACKUP_RESTORE.get_or_init(Default::default).lock()
+                        {
+                            if slot.is_none() {
+                                *slot = Some(pending_restore);
+                            }
                         }
+                    }
+                    if plan.has_cleanup_work() {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            plan.execute_cleanup();
+                        });
                     }
                 }
             }
@@ -4839,14 +5839,20 @@ pub fn run() {
             let initial_window_state = {
                 // Capture provenance during Tauri's Ready callback, while the launch
                 // Apple event is current. AppKit activation has no bearing on this.
-                let runtime_settings = load_runtime_settings_from_state().unwrap_or_default();
+                let snapshot =
+                    load_startup_state_snapshot().unwrap_or_else(|_| StartupStateSnapshot {
+                        runtime_settings: RuntimeSettings::default(),
+                        window_states: HashMap::new(),
+                    });
+                let runtime_settings = snapshot.runtime_settings;
                 replace_runtime_settings(runtime_settings);
                 let launch_args = std::env::args().collect::<Vec<_>>();
                 let source = startup::startup_source(&launch_args, startup::current_launch_event());
                 let visibility = StartupVisibility::new(source, runtime_settings.launch_to_tray);
                 STARTED_SILENTLY.store(visibility.is_silent(), Ordering::SeqCst);
                 let _ = STARTUP_VISIBILITY.set(Mutex::new(visibility));
-                let state = load_window_state("main").ok().flatten();
+                let state = snapshot.window_states.get("main").cloned();
+                seed_last_window_states(snapshot.window_states);
                 let mode = state
                     .as_ref()
                     .map(|state| RestoredWindowMode::from_saved(state.fullscreen, state.maximized))
@@ -4939,14 +5945,17 @@ pub fn run() {
             save_file,
             save_base64_image,
             pick_folder,
+            pick_backup_file,
             get_obsidian_vaults,
             get_obsidian_files,
             open_path,
             open_external_url,
+            open_html_artifact,
             list_capture_windows,
             capture_window,
             backup_to_local_dir,
             restore_from_local_backup,
+            restore_backup_from_path,
             restore_backup_archive,
             restore_encrypted_backup_archive,
             list_local_backup_files,
@@ -4956,10 +5965,8 @@ pub fn run() {
             webdav_backup,
             webdav_restore,
             show_startup_window,
-            show_mini_window,
             hide_mini_window,
             close_mini_window,
-            toggle_mini_window,
             set_mini_window_pin,
             http_delivery::acknowledge_http_chunks,
             http_delivery::replay_http_chunks,
@@ -5007,6 +6014,11 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static RESTORE_TEST_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    fn restore_test_serial() -> &'static tokio::sync::Mutex<()> {
+        RESTORE_TEST_SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
     #[tokio::test]
     async fn cancels_http_while_waiting_for_headers_or_stream_data() {
@@ -5123,6 +6135,7 @@ mod tests {
 
     #[test]
     fn backup_restore_validates_before_writing_and_can_roll_back_files() {
+        let _restore_guard = restore_test_serial().blocking_lock();
         let root = std::env::temp_dir().join(format!("lich13-restore-test-{}", Uuid::new_v4()));
         let data = root.join("Data");
         fs::create_dir_all(&data).unwrap();
@@ -5268,6 +6281,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_mobile_backups_restore_with_their_original_extension() {
+        let _restore_guard = restore_test_serial().lock().await;
         let directory =
             std::env::temp_dir().join(format!("lich13studio-encrypted-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
@@ -5677,6 +6691,7 @@ mod tests {
 
     #[test]
     fn startup_storage_recovery_rolls_back_unique_restore_previous_before_purging_orphans() {
+        let _restore_guard = restore_test_serial().blocking_lock();
         let root = std::env::temp_dir().join(format!("lich13-crash-rollback-{}", Uuid::new_v4()));
         let cache = root.join("Cache");
         let prev_files = root.join("restore-previous-crashed").join("Files");
@@ -6152,6 +7167,212 @@ mod tests {
         fs::remove_dir_all(temp_root).unwrap();
     }
 
+    #[tokio::test]
+    async fn upload_webdav_file_with_retry_reuses_staged_archive_and_respects_attempt_bounds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let temp_root =
+            std::env::temp_dir().join(format!("lich13-webdav-retry-{}", Uuid::new_v4()));
+        let data_root = temp_root.join("Data");
+        let files_dir = data_root.join("Files");
+        fs::create_dir_all(&files_dir).unwrap();
+        let attachment_path = files_dir.join("note.txt");
+        fs::write(&attachment_path, b"consistent-snapshot-attachment").unwrap();
+
+        let payload =
+            r#"{"version":5,"localStorage":{"persist:cherry-studio":"{}"},"indexedDB":{}}"#;
+        let staged_archive = temp_root.join(".webdav-upload.tmp-test");
+        {
+            let file = File::create(&staged_archive).unwrap();
+            let mut writer =
+                write_backup_archive(BufWriter::new(file), payload, true, &data_root).unwrap();
+            writer.flush().unwrap();
+        }
+        let expected_bytes = fs::read(&staged_archive).unwrap();
+        let content_len = expected_bytes.len() as u64;
+
+        // Mutate/delete Data/ after staging — retries must upload the exact frozen staged archive.
+        fs::remove_file(&attachment_path).unwrap();
+
+        async fn read_put_body(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&buf[..header_end]);
+            let expected_len: usize = header_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + expected_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            buf[header_end..header_end + expected_len].to_vec()
+        }
+
+        // 1. Succeeds on 3rd attempt (two transient 503s followed by 201) uploading identical bytes each time
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for attempt in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                bodies.push(read_put_body(&mut sock).await);
+                let resp = if attempt < 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let retry_indices = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let retry_indices_ref = retry_indices.clone();
+        let config = BackupWebDavConfig {
+            url: format!("http://localhost:{port}/dav"),
+            username: "u".into(),
+            password: "p".into(),
+            file_name: Some("lich13studio.zip".into()),
+            skip_backup_file: Some(false),
+            user_agent: None,
+        };
+        let uploaded_url =
+            upload_webdav_file_with_retry(&config, &staged_archive, content_len, 4, move |idx| {
+                retry_indices_ref.lock().unwrap().push(idx);
+                Duration::from_millis(1)
+            })
+            .await
+            .unwrap();
+        assert!(uploaded_url.ends_with("/dav/lich13studio.zip"));
+        assert_eq!(*retry_indices.lock().unwrap(), vec![0, 1]);
+        let received_bodies = server_task.await.unwrap();
+        assert_eq!(received_bodies.len(), 3);
+        for body in received_bodies {
+            assert_eq!(body, expected_bytes);
+        }
+
+        // 2. Clamps attempts to 1..=4 (0 -> 1 attempt; 10 -> 4 attempts) and returns last error on exhaustion
+        let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_port = fail_listener.local_addr().unwrap().port();
+        let fail_server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut sock, _) = fail_listener.accept().await.unwrap();
+                let _ = read_put_body(&mut sock).await;
+                sock.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let fail_config = BackupWebDavConfig {
+            url: format!("http://localhost:{fail_port}/dav"),
+            ..config
+        };
+        let single_err =
+            upload_webdav_file_with_retry(&fail_config, &staged_archive, content_len, 0, |_| {
+                Duration::from_millis(1)
+            })
+            .await
+            .unwrap_err();
+        assert!(single_err.contains("503"));
+
+        let clamped_delays = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let clamped_delays_ref = clamped_delays.clone();
+        let clamped_err = upload_webdav_file_with_retry(
+            &fail_config,
+            &staged_archive,
+            content_len,
+            10,
+            move |idx| {
+                clamped_delays_ref.lock().unwrap().push(idx);
+                Duration::from_millis(1)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(clamped_err.contains("503"));
+        assert_eq!(*clamped_delays.lock().unwrap(), vec![0, 1, 2]);
+        fail_server.await.unwrap();
+
+        assert_eq!(webdav_retry_backoff(0), Duration::from_secs(7));
+        assert_eq!(webdav_retry_backoff(1), Duration::from_secs(17));
+        assert_eq!(webdav_retry_backoff(2), Duration::from_secs(37));
+
+        // 3. Permanent HTTP 401 and local oversized-archive errors fail fast on attempt 1 without sleeping/retrying
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_port = auth_listener.local_addr().unwrap().port();
+        let auth_server = tokio::spawn(async move {
+            let (mut sock, _) = auth_listener.accept().await.unwrap();
+            let _ = read_put_body(&mut sock).await;
+            sock.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let auth_config = BackupWebDavConfig {
+            url: format!("http://localhost:{auth_port}/dav"),
+            ..fail_config.clone()
+        };
+        let auth_delays = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let auth_delays_ref = auth_delays.clone();
+        let auth_err = upload_webdav_file_with_retry(
+            &auth_config,
+            &staged_archive,
+            content_len,
+            4,
+            move |idx| {
+                auth_delays_ref.lock().unwrap().push(idx);
+                Duration::from_millis(1)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(auth_err.contains("401"));
+        assert!(auth_delays.lock().unwrap().is_empty());
+        auth_server.await.unwrap();
+
+        let oversize_delays = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let oversize_delays_ref = oversize_delays.clone();
+        let oversize_err = upload_webdav_file_with_retry(
+            &fail_config,
+            &staged_archive,
+            MAX_WEBDAV_ARCHIVE_BYTES + 1,
+            4,
+            move |idx| {
+                oversize_delays_ref.lock().unwrap().push(idx);
+                Duration::from_millis(1)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(oversize_err.contains("exceeds maximum"));
+        assert!(oversize_delays.lock().unwrap().is_empty());
+
+        fs::remove_dir_all(temp_root).unwrap();
+    }
+
     #[test]
     #[cfg(not(target_os = "android"))]
     fn state_file_mutations_only_default_not_found_and_preserve_pending_window_states_on_error() {
@@ -6236,6 +7457,7 @@ mod tests {
 
     #[tokio::test]
     async fn prefixed_encrypted_backup_archive_roundtrips_without_ast_or_memmove() {
+        let _restore_guard = restore_test_serial().lock().await;
         let root = std::env::temp_dir().join(format!("lich13-prefixed-enc-{}", Uuid::new_v4()));
         let data_root = root.join("Data");
         let restore_root = root.join("RestoredData");
@@ -6303,6 +7525,7 @@ mod tests {
 
     #[test]
     fn restore_from_local_backup_verifies_magic_before_read_and_allows_large_encrypted_archives() {
+        let _restore_guard = restore_test_serial().blocking_lock();
         let root = std::env::temp_dir().join(format!("lich13-local-restore-{}", Uuid::new_v4()));
         let backup_dir = root.join("Backups");
         let export_data_root = root.join("ExportData");
@@ -6416,6 +7639,377 @@ mod tests {
             export_cap_err,
             "Encrypted backup exceeds maximum portable size"
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn format_system_time_handles_epoch_leap_days_centuries_and_pre_epoch() {
+        assert_eq!(
+            format_system_time(SystemTime::UNIX_EPOCH),
+            "1970-01-01T00:00:00.000Z"
+        );
+        // 2000-02-29T12:00:00.000Z (400-year leap)
+        let y2k_leap = SystemTime::UNIX_EPOCH + Duration::from_secs(951_825_600);
+        assert_eq!(format_system_time(y2k_leap), "2000-02-29T12:00:00.000Z");
+        // 2024-02-29T23:59:59.999Z
+        let y2024_leap = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(1_709_251_199)
+            + Duration::from_millis(999);
+        assert_eq!(format_system_time(y2024_leap), "2024-02-29T23:59:59.999Z");
+        // 2100-03-01T00:00:00.000Z (non-leap century)
+        let y2100 = SystemTime::UNIX_EPOCH + Duration::from_secs(4_107_542_400);
+        assert_eq!(format_system_time(y2100), "2100-03-01T00:00:00.000Z");
+        // Pre-epoch: 1969-12-31T23:59:59.750Z
+        let pre_epoch = SystemTime::UNIX_EPOCH - Duration::from_millis(250);
+        assert_eq!(format_system_time(pre_epoch), "1969-12-31T23:59:59.750Z");
+    }
+
+    #[test]
+    fn update_runtime_setting_skips_disk_rewrite_when_value_is_unchanged() {
+        let root = std::env::temp_dir().join(format!("lich13-noop-setting-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("state.json");
+
+        update_runtime_setting_in_path(&state_file, RuntimeSettings::default(), SETTING_TRAY, true)
+            .unwrap();
+        // Record sentinel content with exact formatting to detect if file is rewritten
+        let raw_before = r#"{"runtimeSettings":{"launchToTray":false,"tray":true,"trayOnClose":true},"sentinel":"kept"}"#;
+        fs::write(&state_file, raw_before).unwrap();
+
+        update_runtime_setting_in_path(&state_file, RuntimeSettings::default(), SETTING_TRAY, true)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&state_file).unwrap(),
+            raw_before,
+            "unchanged runtime setting must skip rewrite/fsync"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshotted_startup_cleanup_does_not_delete_files_created_after_plan() {
+        let root = std::env::temp_dir().join(format!("lich13-plan-cleanup-{}", Uuid::new_v4()));
+        let cache = root.join("Cache");
+        let exports = cache.join("exports");
+        fs::create_dir_all(&exports).unwrap();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        let stale_export = exports.join("stale.zip");
+        fs::write(&stale_export, b"old").unwrap();
+
+        let plan = plan_storage_recovery_in_dir(&root, Some(&cache), Duration::ZERO).unwrap();
+        // A new export arrives before background execute_cleanup runs
+        let fresh_export = exports.join("fresh.zip");
+        fs::write(&fresh_export, b"new").unwrap();
+
+        plan.execute_cleanup();
+        assert!(!stale_export.exists());
+        assert!(fresh_export.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_archive_enforces_shared_limits_compression_and_output_path_boundaries() {
+        let _restore_guard = restore_test_serial().blocking_lock();
+        let root = std::env::temp_dir().join(format!("lich13-bk-limits-{}", Uuid::new_v4()));
+        let data_root = root.join("Data");
+        let files_dir = data_root.join("Files");
+        let restore_root = root.join("Restored").join("Data");
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::create_dir_all(&restore_root).unwrap();
+        fs::write(restore_root.join("keep.txt"), b"keep").unwrap();
+
+        // Precompressed formats use Stored; text formats use Deflated
+        assert!(is_precompressed_extension("PNG"));
+        assert!(is_precompressed_extension("jpg"));
+        assert!(is_precompressed_extension("pdf"));
+        assert!(!is_precompressed_extension("txt"));
+        assert!(!is_precompressed_extension("json"));
+
+        // Output path boundaries: inside Data/ rejected, sibling backups/ allowed even before creation
+        assert!(validate_backup_output_path(&data_root.join("bk.zip"), &data_root).is_err());
+        assert!(validate_backup_output_path(&files_dir.join("bk.zip"), &data_root).is_err());
+        assert!(validate_backup_output_path(
+            &root.join("backups").join("..").join("Data").join("bk.zip"),
+            &data_root
+        )
+        .is_err());
+        assert!(validate_backup_output_path(
+            &root.join("backups").join("lich13studio.zip"),
+            &data_root
+        )
+        .is_ok());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link-to-data");
+            std::os::unix::fs::symlink(&data_root, &link).unwrap();
+            assert!(validate_backup_output_path(&link.join("bk.zip"), &data_root).is_err());
+
+            // Symlink inside Data/ pointing to an existing file outside Data/ must be rejected
+            let outside_target = root.join("outside-target.zip");
+            fs::write(&outside_target, b"preserve-me").unwrap();
+            let inside_escape_link = data_root.join("escape-link.zip");
+            std::os::unix::fs::symlink(&outside_target, &inside_escape_link).unwrap();
+            assert!(validate_backup_output_path(&inside_escape_link, &data_root).is_err());
+            assert!(write_backup_archive_to_file(
+                &inside_escape_link,
+                r#"{"version":5,"localStorage":{"persist:cherry-studio":"{}"},"indexedDB":{}}"#,
+                false,
+                &data_root
+            )
+            .is_err());
+            assert_eq!(fs::read(&outside_target).unwrap(), b"preserve-me");
+            assert!(fs::symlink_metadata(&inside_escape_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // Dangling symlink inside Data/ pointing outside Data/ must also be rejected
+            let dangling_outside = root.join("nonexistent-outside.zip");
+            let dangling_inside_link = data_root.join("dangling-escape.zip");
+            std::os::unix::fs::symlink(&dangling_outside, &dangling_inside_link).unwrap();
+            assert!(validate_backup_output_path(&dangling_inside_link, &data_root).is_err());
+            assert!(!dangling_outside.exists());
+
+            // Remove test symlinks before exporting Data/ below
+            fs::remove_file(&inside_escape_link).unwrap();
+            fs::remove_file(&dangling_inside_link).unwrap();
+        }
+
+        // Write files and verify export/restore limits
+        fs::write(files_dir.join("img.png"), vec![0x89u8; 256]).unwrap();
+        fs::write(files_dir.join("doc.txt"), vec![b'a'; 256]).unwrap();
+        let payload = r#"{"version":5,"localStorage":{"persist:cherry-studio":"{}"},"indexedDB":{"topics":[]}}"#;
+
+        // Export entry count limit
+        let small_entry_limits = BackupArchiveLimits {
+            max_json_bytes: 1024 * 1024,
+            max_data_bytes: 1024 * 1024,
+            max_entries: 2,
+        };
+        assert!(write_backup_archive_with_limits(
+            Cursor::new(Vec::new()),
+            payload,
+            true,
+            &data_root,
+            small_entry_limits
+        )
+        .is_err());
+
+        // Export uncompressed data limit
+        let small_data_limits = BackupArchiveLimits {
+            max_json_bytes: 1024 * 1024,
+            max_data_bytes: 300,
+            max_entries: 100,
+        };
+        assert!(write_backup_archive_with_limits(
+            Cursor::new(Vec::new()),
+            payload,
+            true,
+            &data_root,
+            small_data_limits
+        )
+        .is_err());
+
+        // Valid export checks Stored vs Deflated entries
+        let archive_bytes =
+            write_backup_archive(Cursor::new(Vec::new()), payload, true, &data_root)
+                .unwrap()
+                .into_inner();
+        {
+            let mut zip = ZipArchive::new(Cursor::new(&archive_bytes)).unwrap();
+            assert_eq!(
+                zip.by_name("Data/Files/img.png").unwrap().compression(),
+                CompressionMethod::Stored
+            );
+            assert_eq!(
+                zip.by_name("Data/Files/doc.txt").unwrap().compression(),
+                CompressionMethod::Deflated
+            );
+        }
+
+        // Restore rejects zip-bomb data limit and cleans staging without touching existing Data/
+        let err_data = extract_backup_archive_from_reader_with_limits(
+            Cursor::new(&archive_bytes),
+            &restore_root,
+            small_data_limits,
+        )
+        .unwrap_err();
+        assert!(err_data.contains("uncompressed size"));
+        assert_eq!(fs::read(restore_root.join("keep.txt")).unwrap(), b"keep");
+        assert!(fs::read_dir(restore_root.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("restore-staging-")));
+
+        // Restore rejects oversize JSON via take(limit + 1)
+        let small_json_limits = BackupArchiveLimits {
+            max_json_bytes: 16,
+            max_data_bytes: 1024 * 1024,
+            max_entries: 100,
+        };
+        let err_json = extract_backup_archive_from_reader_with_limits(
+            Cursor::new(&archive_bytes),
+            &restore_root,
+            small_json_limits,
+        )
+        .unwrap_err();
+        assert!(err_json.contains("JSON exceeds"));
+
+        // decode_portable_backup rejects invalid raw JSON
+        assert!(decode_portable_backup("bad.json", b"{}", &restore_root).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn obsidian_traversal_respects_depth_entry_limits_and_skips_symlinks() {
+        let root = std::env::temp_dir().join(format!("lich13-obs-limits-{}", Uuid::new_v4()));
+        let deep = root.join("a").join("b").join("c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(root.join("top.md"), b"# top").unwrap();
+        fs::write(root.join("a").join("mid.md"), b"# mid").unwrap();
+        fs::write(deep.join("leaf.md"), b"# leaf").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join("loop-link")).unwrap();
+        }
+
+        let mut depth_limited = Vec::new();
+        traverse_obsidian_directory_with_limits(&root, "", 0, 1, 100, &mut depth_limited).unwrap();
+        assert!(depth_limited.iter().any(|item| item.path == "top.md"));
+        assert!(!depth_limited
+            .iter()
+            .any(|item| item.path == "a/b/c/leaf.md"));
+
+        let mut entry_limited = Vec::new();
+        traverse_obsidian_directory_with_limits(&root, "", 0, 32, 2, &mut entry_limited).unwrap();
+        assert_eq!(entry_limited.len(), 2);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn stage_html_artifact_sanitizes_names_and_cleans_stale_files() {
+        let dir = std::env::temp_dir().join(format!("lich13-html-art-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("old.html");
+        fs::write(&stale, b"old").unwrap();
+
+        let staged =
+            stage_html_artifact_in_dir(&dir, "<h1>Hi</h1>", Some("../evil/demo"), Duration::ZERO)
+                .unwrap();
+        assert!(!stale.exists());
+        assert!(staged.exists());
+        assert!(staged
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-demo.html"));
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "<h1>Hi</h1>");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_unicode_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\demo\artifacts\a.html"),
+            r"C:\Users\demo\artifacts\a.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\d:\Users\中文\artifacts\预览.html"),
+            r"d:\Users\中文\artifacts\预览.html"
+        );
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:"), r"C:");
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\artifacts\a.html"),
+            r"\\server\share\artifacts\a.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\unc\服务器\共享\预览.html"),
+            r"\\服务器\共享\预览.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\artifacts\a.html"
+            ),
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\artifacts\a.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.html"),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.html"
+        );
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\"), r"\\?\UNC\");
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\中文.html"),
+            r"\\?\中文.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\demo\artifacts\a.html"),
+            r"C:\Users\demo\artifacts\a.html"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/tmp/artifacts/a.html"),
+            "/tmp/artifacts/a.html"
+        );
+    }
+
+    #[test]
+    fn gzip_bak_restore_enforces_limits_and_picked_path_allowlist() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let root = std::env::temp_dir().join(format!("lich13-bak-gzip-{}", Uuid::new_v4()));
+        let restore_root = root.join("Data");
+        fs::create_dir_all(&restore_root).unwrap();
+
+        let payload =
+            r#"{"version":5,"localStorage":{"persist:cherry-studio":"{}"},"indexedDB":{}}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let gzipped = encoder.finish().unwrap();
+
+        let bak_path = root.join("legacy-backup.bak");
+        fs::write(&bak_path, &gzipped).unwrap();
+
+        // File-path restore (desktop picker & local backup) decompresses gzip .bak cleanly.
+        let from_file =
+            restore_backup_from_file_path(&bak_path, &restore_root, None, 1024 * 1024).unwrap();
+        assert_eq!(from_file.payload, payload);
+        assert_eq!(from_file.restore_id, None);
+
+        // Portable byte restore also decompresses gzip .bak cleanly.
+        let from_bytes = decode_portable_backup("legacy.bak", &gzipped, &restore_root).unwrap();
+        assert_eq!(from_bytes.payload, payload);
+
+        // Oversized decompressed .bak (gzip bomb) is rejected by max_json_bytes.
+        let err = restore_backup_from_file_path(&bak_path, &restore_root, None, 16).unwrap_err();
+        assert!(err.contains("exceeds maximum") || err.contains("Invalid backup data"));
+
+        // Corrupt gzip payload is rejected cleanly.
+        let corrupt_path = root.join("corrupt.bak");
+        fs::write(&corrupt_path, [0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]).unwrap();
+        assert!(
+            restore_backup_from_file_path(&corrupt_path, &restore_root, None, 1024 * 1024).is_err()
+        );
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let canonical_bak = bak_path.canonicalize().unwrap();
+            assert!(!is_picked_backup_path(&canonical_bak));
+            let registered = register_picked_backup_path(&bak_path).unwrap();
+            assert_eq!(registered, canonical_bak);
+            assert!(is_picked_backup_path(&canonical_bak));
+        }
 
         fs::remove_dir_all(root).unwrap();
     }

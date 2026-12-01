@@ -32,6 +32,7 @@ interface BlockManagerDependencies {
   // 节流器管理从外部传入
   throttledBlockUpdate: (id: string, blockUpdate: any) => void
   cancelThrottledBlockUpdate: (id: string) => void
+  isStreamActive?: () => boolean
 }
 
 export class BlockManager {
@@ -40,6 +41,7 @@ export class BlockManager {
   // 简化后的状态管理
   private _activeBlockInfo: ActiveBlockInfo | null = null
   private _lastBlockType: MessageBlockType | null = null // 保留用于错误处理
+  private _ownedBlockIds = new Set<string>()
 
   constructor(dependencies: BlockManagerDependencies) {
     this.deps = dependencies
@@ -48,6 +50,10 @@ export class BlockManager {
   // Getters
   get activeBlockInfo() {
     return this._activeBlockInfo
+  }
+
+  get ownedBlockIds(): ReadonlySet<string> {
+    return this._ownedBlockIds
   }
 
   get lastBlockType() {
@@ -80,6 +86,7 @@ export class BlockManager {
     blockType: MessageBlockType,
     isComplete: boolean = false
   ) {
+    this._ownedBlockIds.add(blockId)
     const isBlockTypeChanged = this._lastBlockType !== null && this._lastBlockType !== blockType
     if (isBlockTypeChanged || isComplete) {
       // 如果块类型改变且切换到新块，先冲刷并持久化上一个活跃块的挂起更新
@@ -115,10 +122,13 @@ export class BlockManager {
    */
   async handleBlockTransition(newBlock: MessageBlock, newBlockType: MessageBlockType) {
     logger.debug('handleBlockTransition', { newBlock, newBlockType })
+    if (this.deps.isStreamActive && !this.deps.isStreamActive()) return
+    this._ownedBlockIds.add(newBlock.id)
     if (this._activeBlockInfo && this._activeBlockInfo.id !== newBlock.id) {
       const prevBlockId = this._activeBlockInfo.id
       this.deps.cancelThrottledBlockUpdate(prevBlockId)
       await this.deps.saveUpdatedBlockToDB(prevBlockId, this.deps.assistantMsgId, this.deps.topicId, this.deps.getState)
+      if (this.deps.isStreamActive && !this.deps.isStreamActive()) return
     }
     this._lastBlockType = newBlockType
     this._activeBlockInfo = { id: newBlock.id, type: newBlockType } // 设置新的活跃块信息

@@ -88,15 +88,17 @@ const Table: React.FC<Props> = ({ children, node, blockId, lineOffset = 0, charO
 
   return (
     <TableWrapper className="table-wrapper">
-      <table ref={tableRef}>{children}</table>
+      <TableScrollArea className="table-scroll-area">
+        <table ref={tableRef}>{children}</table>
+      </TableScrollArea>
       <ToolbarWrapper className="table-toolbar">
         <Tooltip title={t('common.copy')} mouseEnterDelay={0.8}>
-          <ToolButton role="button" aria-label={t('common.copy')} onClick={handleCopyTable}>
+          <ToolButton aria-label={t('common.copy')} onClick={handleCopyTable}>
             {copied ? <Check size={14} color="var(--color-primary)" /> : <CopyIcon size={14} />}
           </ToolButton>
         </Tooltip>
         <Tooltip title={t('common.export.excel')} mouseEnterDelay={0.8}>
-          <ToolButton role="button" aria-label={t('common.export.excel')} onClick={handleExportExcel}>
+          <ToolButton aria-label={t('common.export.excel')} onClick={handleExportExcel}>
             <FileSpreadsheet size={14} />
           </ToolButton>
         </Tooltip>
@@ -206,11 +208,18 @@ const TableWrapper = styled.div`
     transform: translateZ(0);
     will-change: opacity;
   }
-  &:hover {
+  &:hover,
+  &:focus-within {
     .table-toolbar {
       opacity: 1;
     }
   }
+`
+
+const TableScrollArea = styled.div`
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 `
 
 const ToolbarWrapper = styled.div`
@@ -222,12 +231,14 @@ const ToolbarWrapper = styled.div`
   gap: 4px;
 `
 
-const ToolButton = styled.div`
+const ToolButton = styled.button.attrs({ type: 'button' })`
   display: flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
+  padding: 0;
+  border: none;
   border-radius: 4px;
   cursor: pointer;
   user-select: none;
@@ -239,6 +250,11 @@ const ToolButton = styled.div`
 
   &:hover {
     background-color: var(--color-background-soft);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
 `
 

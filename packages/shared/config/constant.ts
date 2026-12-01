@@ -6,8 +6,6 @@ export const imageExts = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp']
 export const videoExts = ['.mp4', '.avi', '.mov', '.wmv', '.flv', '.mkv']
 export const audioExts = ['.mp3', '.wav', '.ogg', '.flac', '.aac']
 export const documentExts = ['.pdf', '.doc', '.docx', '.pptx', '.xlsx', '.odt', '.odp', '.ods']
-export const thirdPartyApplicationExts = ['.draftsExport']
-export const bookExts = ['.epub']
 
 export const API_SERVER_DEFAULTS = {
   HOST: '127.0.0.1',
@@ -18,7 +16,7 @@ export const API_SERVER_DEFAULTS = {
  * A categorized map of custom text-based file extensions that are NOT included
  * in the linguist database. This is for special cases or project-specific files.
  */
-export const customTextExts = new Map([
+const customTextExts = new Map([
   [
     'language',
     [
@@ -148,14 +146,6 @@ export const customTextExts = new Map([
  */
 export const textExts = [...new Set([...Array.from(customTextExts.values()).flat(), ...codeLangExts])]
 
-export const ZOOM_LEVELS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5]
-
-// 从 ZOOM_LEVELS 生成 Ant Design Select 所需的 options 结构
-export const ZOOM_OPTIONS = ZOOM_LEVELS.map((level) => ({
-  value: level,
-  label: `${Math.round(level * 100)}%`
-}))
-
 export const ZOOM_SHORTCUTS = [
   {
     key: 'zoom_in',
@@ -191,7 +181,7 @@ export enum UpgradeChannel {
   BETA = 'beta' // 预览版本
 }
 
-export const MIN_WINDOW_WIDTH = 960
+export const MIN_WINDOW_WIDTH = 1120
 export const SECOND_MIN_WINDOW_WIDTH = 520
-export const MIN_WINDOW_HEIGHT = 600
+export const MIN_WINDOW_HEIGHT = 720
 export const defaultByPassRules = 'localhost,127.0.0.1,::1'

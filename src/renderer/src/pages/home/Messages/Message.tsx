@@ -2,12 +2,14 @@ import { loggerService } from '@logger'
 import HorizontalScrollContainer from '@renderer/components/HorizontalScrollContainer'
 import { useMessageEditing } from '@renderer/context/MessageEditingContext'
 import { useAssistant } from '@renderer/hooks/useAssistant'
-import { useChatContext } from '@renderer/hooks/useChatContext'
+import { useIsMultiSelectMode } from '@renderer/hooks/useChatContext'
 import { useMessageOperations } from '@renderer/hooks/useMessageOperations'
 import { useModel } from '@renderer/hooks/useModel'
 import { useTimer } from '@renderer/hooks/useTimer'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
 import { getMessageModelId } from '@renderer/services/MessagesService'
+import { useMobileBack } from '@renderer/services/mobile/back'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { getModelUniqId } from '@renderer/services/ModelService'
 import { estimateMessageUsage } from '@renderer/services/TokenService'
 import { useAppSelector } from '@renderer/store'
@@ -18,7 +20,7 @@ import { scrollIntoView } from '@renderer/utils/dom'
 import { isMessageProcessing } from '@renderer/utils/messageUtils/is'
 import { Divider } from 'antd'
 import type { Dispatch, FC, SetStateAction } from 'react'
-import React, { memo, useCallback, useEffect, useRef } from 'react'
+import React, { lazy, memo, Suspense, useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
 
@@ -27,7 +29,8 @@ import MessageEditor from './MessageEditor'
 import MessageErrorBoundary from './MessageErrorBoundary'
 import MessageHeader from './MessageHeader'
 import MessageMenubar from './MessageMenubar'
-import MessageOutline from './MessageOutline'
+
+const LazyMessageOutline = lazy(() => import('./MessageOutline'))
 
 interface Props {
   message: Message
@@ -68,7 +71,7 @@ const MessageItem: FC<Props> = ({
 }) => {
   const { t } = useTranslation()
   const { assistant, setModel } = useAssistant(message.assistantId)
-  const { isMultiSelectMode } = useChatContext(topic)
+  const isMultiSelectMode = useIsMultiSelectMode()
   const model = useModel(getMessageModelId(message), message.model?.provider) || message.model
   const messageFont = useAppSelector((state) => state.settings.messageFont)
   const fontSize = useAppSelector((state) => state.settings.fontSize)
@@ -79,6 +82,8 @@ const MessageItem: FC<Props> = ({
   const { editingMessageId, stopEditing } = useMessageEditing()
   const { setTimeoutTimer } = useTimer()
   const isEditing = editingMessageId === message.id
+
+  useMobileBack(runtimeCapabilities.android && isEditing, stopEditing)
 
   useEffect(() => {
     if (isEditing && messageContainerRef.current) {
@@ -159,7 +164,7 @@ const MessageItem: FC<Props> = ({
   if (message.type === 'clear') {
     return (
       <NewContextMessage
-        isMultiSelectMode={isMultiSelectMode}
+        $isMultiSelectMode={isMultiSelectMode}
         className="clear-context-divider"
         onClick={() => {
           if (isMultiSelectMode) {
@@ -203,9 +208,14 @@ const MessageItem: FC<Props> = ({
         )}
         {!isEditing && (
           <>
-            {!isMultiSelectMode && message.role === 'assistant' && showMessageOutline && (
-              <MessageOutline message={message} />
-            )}
+            {!runtimeCapabilities.android &&
+              !isMultiSelectMode &&
+              message.role === 'assistant' &&
+              showMessageOutline && (
+                <Suspense fallback={null}>
+                  <LazyMessageOutline message={message} />
+                </Suspense>
+              )}
             <MessageContentContainer
               className="message-content-container"
               style={{
@@ -265,7 +275,8 @@ const MessageContainer = styled.div`
       opacity: 1;
     }
   }
-  &:hover {
+  &:hover,
+  &:focus-within {
     .menubar {
       opacity: 1;
     }
@@ -289,11 +300,11 @@ const MessageFooter = styled.div`
   margin-top: 3px;
 `
 
-const NewContextMessage = styled.div<{ isMultiSelectMode: boolean }>`
+const NewContextMessage = styled.div<{ $isMultiSelectMode: boolean }>`
   cursor: pointer;
   flex: 1;
 
-  ${({ isMultiSelectMode }) => isMultiSelectMode && 'cursor: default;'}
+  ${({ $isMultiSelectMode }) => $isMultiSelectMode && 'cursor: default;'}
 `
 
 export default memo(MessageItem)

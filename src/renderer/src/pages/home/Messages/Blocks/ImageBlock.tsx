@@ -16,17 +16,22 @@ const ImageBlock: React.FC<Props> = ({ block, isSingle = false }) => {
 
   useEffect(() => {
     let cancelled = false
+    let acquired = false
+    const file = block.file
 
-    if (!block.file) {
+    if (!file) {
       setPreviewSrc('')
       return
     }
 
-    void FileManager.resolvePreviewUrl(block.file)
+    void FileManager.resolvePreviewUrl(file)
       .then((src) => {
-        if (!cancelled) {
-          setPreviewSrc(src)
+        if (cancelled) {
+          if (src) FileManager.releasePreviewUrl(file)
+          return
         }
+        acquired = Boolean(src)
+        setPreviewSrc(src)
       })
       .catch(() => {
         if (!cancelled) {
@@ -36,6 +41,9 @@ const ImageBlock: React.FC<Props> = ({ block, isSingle = false }) => {
 
     return () => {
       cancelled = true
+      if (acquired) {
+        FileManager.releasePreviewUrl(file)
+      }
     }
   }, [block.file])
 

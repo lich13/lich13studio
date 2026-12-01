@@ -1,6 +1,4 @@
-import { lightbulbVariants } from '@renderer/utils/motionVariants'
 import { ChevronRight, Lightbulb } from 'lucide-react'
-import { motion } from 'motion/react'
 import React, { useMemo } from 'react'
 import styled from 'styled-components'
 
@@ -47,12 +45,12 @@ const ThinkingEffect: React.FC<Props> = ({ isThinking, thinkingTimeText, content
   return (
     <ThinkingContainer style={{ height: containerHeight }} className={expanded ? 'expanded' : ''}>
       <LoadingContainer>
-        <motion.div variants={lightbulbVariants} animate={isThinking ? 'active' : 'idle'} initial="idle">
+        <div className={isThinking ? 'animation-lightbulb-active' : undefined}>
           <Lightbulb
             size={!showThinking || messages.length < 2 ? 20 : 26}
             style={{ transition: 'width 150ms, height 150ms' }}
           />
-        </motion.div>
+        </div>
       </LoadingContainer>
 
       <TextContainer>
@@ -62,17 +60,8 @@ const ThinkingEffect: React.FC<Props> = ({ isThinking, thinkingTimeText, content
           <Content>
             <Messages
               style={{
-                height: messages.length * LINE_HEIGHT
-              }}
-              initial={{
-                y: -2
-              }}
-              animate={{
-                y: -messages.length * LINE_HEIGHT - 2
-              }}
-              transition={{
-                duration: 0.15,
-                ease: 'linear'
+                height: messages.length * LINE_HEIGHT,
+                transform: `translateY(${-messages.length * LINE_HEIGHT - 2}px)`
               }}>
               {messages.map((message, index) => (
                 <Message key={index}>{message}</Message>
@@ -163,13 +152,15 @@ const Content = styled.div`
   position: relative;
 `
 
-const Messages = styled(motion.div)`
+const Messages = styled.div`
   width: 100%;
   position: absolute;
   top: 100%;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
+  transition: transform 0.15s linear;
+  will-change: transform;
 `
 
 const Message = styled.div`

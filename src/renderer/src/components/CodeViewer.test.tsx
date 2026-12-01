@@ -18,11 +18,14 @@ vi.mock('@logger', () => ({
   }
 }))
 
+const mockCodeViewerSettings = {
+  codeShowLineNumbers: true,
+  fontSize: 14
+}
+
 vi.mock('@renderer/hooks/useSettings', () => ({
-  useSettings: () => ({
-    codeShowLineNumbers: true,
-    fontSize: 14
-  })
+  useSettings: () => mockCodeViewerSettings,
+  useSetting: (key: keyof typeof mockCodeViewerSettings) => mockCodeViewerSettings[key]
 }))
 
 vi.mock('@renderer/context/CodeStyleProvider', () => ({

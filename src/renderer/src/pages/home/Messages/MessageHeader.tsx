@@ -1,12 +1,11 @@
 import EmojiAvatar from '@renderer/components/Avatar/EmojiAvatar'
 import { HStack } from '@renderer/components/Layout'
 import UserPopup from '@renderer/components/Popups/UserPopup'
-import { APP_NAME, AppLogo, isLocalAi } from '@renderer/config/env'
 import { getModelLogoById } from '@renderer/config/models'
 import { useTheme } from '@renderer/context/ThemeProvider'
 import useAvatar from '@renderer/hooks/useAvatar'
-import { useChatContext } from '@renderer/hooks/useChatContext'
-import { useMessageStyle, useSettings } from '@renderer/hooks/useSettings'
+import { useIsMultiSelectMode, useMessageSelected, useMultiSelectActions } from '@renderer/hooks/useChatContext'
+import { useMessageStyle, useSetting } from '@renderer/hooks/useSettings'
 import { getMessageModelId } from '@renderer/services/MessagesService'
 import { getModelName } from '@renderer/services/ModelService'
 import type { Assistant, Model, Topic } from '@renderer/types'
@@ -30,29 +29,24 @@ interface Props {
   isGroupContextMessage?: boolean
 }
 
-const getAvatarSource = (isLocalAi: boolean, modelId: string | undefined, theme: 'light' | 'dark' | 'system') => {
-  if (isLocalAi) return AppLogo
+const getAvatarSource = (modelId: string | undefined, theme: 'light' | 'dark' | 'system') => {
   return modelId ? getModelLogoById(modelId, theme) : undefined
 }
 
-const MessageHeader: FC<Props> = memo(({ assistant, model, message, topic, isGroupContextMessage }) => {
+const MessageHeader: FC<Props> = memo(({ assistant, model, message, isGroupContextMessage }) => {
   const avatar = useAvatar()
   const { theme } = useTheme()
-  const { userName } = useSettings()
+  const userName = useSetting('userName')
   const { t } = useTranslation()
   const { isBubbleStyle } = useMessageStyle()
 
-  const { isMultiSelectMode, selectedMessageIds, handleSelectMessage } = useChatContext(topic)
+  const isMultiSelectMode = useIsMultiSelectMode()
+  const isSelected = useMessageSelected(message.id)
+  const { handleSelectMessage } = useMultiSelectActions()
 
-  const isSelected = selectedMessageIds?.includes(message.id)
-
-  const avatarSource = useMemo(() => getAvatarSource(isLocalAi, getMessageModelId(message), theme), [message, theme])
+  const avatarSource = useMemo(() => getAvatarSource(getMessageModelId(message), theme), [message, theme])
 
   const getUserName = useCallback(() => {
-    if (isLocalAi && message.role !== 'user') {
-      return APP_NAME
-    }
-
     if (message.role === 'assistant') {
       return getModelName(model) || getMessageModelId(message) || ''
     }
@@ -81,7 +75,7 @@ const MessageHeader: FC<Props> = memo(({ assistant, model, message, topic, isGro
           style={{
             borderRadius: '25%',
             cursor: 'default',
-            border: isLocalAi ? '1px solid var(--color-border-soft)' : 'none',
+            border: 'none',
             filter: theme === 'dark' ? 'invert(0.05)' : undefined
           }}>
           {avatarName}
@@ -104,7 +98,7 @@ const MessageHeader: FC<Props> = memo(({ assistant, model, message, topic, isGro
       )}
       <UserWrap>
         <HStack alignItems="center" justifyContent={userNameJustifyContent}>
-          <UserName $isBubbleStyle={isBubbleStyle} theme={theme}>
+          <UserName $isBubbleStyle={isBubbleStyle} $theme={theme}>
             {username}
           </UserName>
           {isGroupContextMessage && (
@@ -161,10 +155,10 @@ const InfoWrap = styled.div`
   min-width: 0;
 `
 
-const UserName = styled.span<{ $isBubbleStyle?: boolean; theme?: string }>`
+const UserName = styled.span<{ $isBubbleStyle?: boolean; $theme?: string }>`
   font-size: 14px;
   font-weight: 600;
-  color: ${(props) => (props.$isBubbleStyle && props.theme === 'dark' ? 'white' : 'var(--color-text)')};
+  color: ${(props) => (props.$isBubbleStyle && props.$theme === 'dark' ? 'white' : 'var(--color-text)')};
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

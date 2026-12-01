@@ -16,14 +16,54 @@ let topicChangeSubscribers = 0
 let topicChangeUnsubscribe: (() => void) | null = null
 let activeDispatchRef: ReturnType<typeof useDispatch> | null = null
 
+export const useIsMultiSelectMode = (): boolean =>
+  useSelector((state: RootState) => state.runtime.chat.isMultiSelectMode)
+
+export const useMessageSelected = (messageId: string): boolean =>
+  useSelector((state: RootState) => state.runtime.chat.selectedMessageIds.includes(messageId))
+
+export const useMultiSelectActions = () => {
+  const dispatch = useDispatch()
+  const store = useStore<RootState>()
+
+  const handleToggleMultiSelectMode = useCallback(
+    (value: boolean) => {
+      dispatch(toggleMultiSelectMode(value))
+    },
+    [dispatch]
+  )
+
+  const handleSelectMessage = useCallback(
+    (messageId: string, selected: boolean) => {
+      const currentIds = store.getState().runtime.chat.selectedMessageIds
+      dispatch(
+        setSelectedMessageIds(
+          selected
+            ? currentIds.includes(messageId)
+              ? currentIds
+              : [...currentIds, messageId]
+            : currentIds.filter((id) => id !== messageId)
+        )
+      )
+    },
+    [dispatch, store]
+  )
+
+  return {
+    toggleMultiSelectMode: handleToggleMultiSelectMode,
+    handleSelectMessage
+  }
+}
+
 export const useChatContext = (activeTopic: Topic) => {
   const { t } = useTranslation()
   const dispatch = useDispatch()
   const store = useStore<RootState>()
-  const { deleteMessage } = useMessageOperations(activeTopic)
+  const { deleteMessages } = useMessageOperations(activeTopic)
 
-  const isMultiSelectMode = useSelector((state: RootState) => state.runtime.chat.isMultiSelectMode)
+  const isMultiSelectMode = useIsMultiSelectMode()
   const selectedMessageIds = useSelector((state: RootState) => state.runtime.chat.selectedMessageIds)
+  const { toggleMultiSelectMode: handleToggleMultiSelectMode, handleSelectMessage } = useMultiSelectActions()
 
   useEffect(() => {
     activeDispatchRef = dispatch
@@ -44,28 +84,6 @@ export const useChatContext = (activeTopic: Topic) => {
       }
     }
   }, [dispatch, store])
-
-  const handleToggleMultiSelectMode = useCallback(
-    (value: boolean) => {
-      dispatch(toggleMultiSelectMode(value))
-    },
-    [dispatch]
-  )
-
-  const handleSelectMessage = useCallback(
-    (messageId: string, selected: boolean) => {
-      dispatch(
-        setSelectedMessageIds(
-          selected
-            ? selectedMessageIds.includes(messageId)
-              ? selectedMessageIds
-              : [...selectedMessageIds, messageId]
-            : selectedMessageIds.filter((id) => id !== messageId)
-        )
-      )
-    },
-    [dispatch, selectedMessageIds]
-  )
 
   const handleMultiSelectAction = useCallback(
     async (actionType: string, messageIds: string[]) => {
@@ -88,7 +106,7 @@ export const useChatContext = (activeTopic: Topic) => {
             centered: true,
             onOk: async () => {
               try {
-                await Promise.all(messageIds.map((messageId) => deleteMessage(messageId)))
+                await deleteMessages(messageIds)
                 window.toast.success(t('message.delete.success'))
                 handleToggleMultiSelectMode(false)
               } catch (error) {
@@ -145,7 +163,7 @@ export const useChatContext = (activeTopic: Topic) => {
           break
       }
     },
-    [t, store, activeTopic.id, deleteMessage, handleToggleMultiSelectMode]
+    [t, store, activeTopic.id, deleteMessages, handleToggleMultiSelectMode]
   )
 
   return {

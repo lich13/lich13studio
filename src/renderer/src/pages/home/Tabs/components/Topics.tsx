@@ -3,6 +3,7 @@ import AssistantAvatar from '@renderer/components/Avatar/AssistantAvatar'
 import type { DraggableVirtualListRef } from '@renderer/components/DraggableList'
 import { DraggableVirtualList } from '@renderer/components/DraggableList'
 import { CopyIcon, DeleteIcon, EditIcon } from '@renderer/components/Icons'
+import { MobileActionSheet, type MobileActionSheetItem } from '@renderer/components/mobile'
 import PromptPopup from '@renderer/components/Popups/PromptPopup'
 import { isMac } from '@renderer/config/constant'
 import { db } from '@renderer/databases'
@@ -12,6 +13,7 @@ import { useSettings } from '@renderer/hooks/useSettings'
 import { finishTopicRenaming, startTopicRenaming, TopicManager } from '@renderer/hooks/useTopic'
 import { getDefaultTopic } from '@renderer/services/AssistantService'
 import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import type { RootState } from '@renderer/store'
 import { newMessagesActions } from '@renderer/store/newMessage'
 import type { Assistant, Topic } from '@renderer/types'
@@ -19,20 +21,25 @@ import { classNames, removeSpecialCharactersForFileName } from '@renderer/utils'
 import { copyTopicAsMarkdown, copyTopicAsPlainText } from '@renderer/utils/copy'
 import { clearTopicQueue } from '@renderer/utils/queue'
 import type { MenuProps } from 'antd'
-import { Dropdown, Tooltip } from 'antd'
+import { Dropdown, Input, Tooltip } from 'antd'
 import type { ItemType, MenuItemType } from 'antd/es/menu/interface'
 import dayjs from 'dayjs'
 import findIndex from 'lodash/findIndex'
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpToLine,
   BrushCleaning,
   CheckSquare,
   FolderOpen,
   HelpCircle,
   ListChecks,
   MenuIcon,
+  MoreHorizontal,
   PackagePlus,
   PinIcon,
   PinOffIcon,
+  Search,
   Sparkles,
   Square,
   UploadIcon,
@@ -66,9 +73,24 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
   const borderRadius = showTopicTime ? 12 : 'var(--list-item-border-radius)'
 
   const [deletingTopicId, setDeletingTopicId] = useState<string | null>(null)
-  const deleteTimerRef = useRef<NodeJS.Timeout>(null)
+  const deleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pinScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null)
+  const [mobileSearchText, setMobileSearchText] = useState('')
   const listRef = useRef<DraggableVirtualListRef>(null)
+
+  useEffect(() => {
+    return () => {
+      if (deleteTimerRef.current) {
+        clearTimeout(deleteTimerRef.current)
+        deleteTimerRef.current = null
+      }
+      if (pinScrollTimerRef.current) {
+        clearTimeout(pinScrollTimerRef.current)
+        pinScrollTimerRef.current = null
+      }
+    }
+  }, [])
 
   // 管理模式状态
   const manageState = useTopicManageMode()
@@ -144,6 +166,10 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
           setActiveTopic(assistant.topics[index + 1 === assistant.topics.length ? index - 1 : index + 1])
         }
       }
+      if (deleteTimerRef.current) {
+        clearTimeout(deleteTimerRef.current)
+        deleteTimerRef.current = null
+      }
       await removeTopic(topic)
       setDeletingTopicId(null)
     },
@@ -177,7 +203,11 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
         }
 
         // 延迟滚动到话题位置（等待渲染完成）
-        setTimeout(() => {
+        if (pinScrollTimerRef.current) {
+          clearTimeout(pinScrollTimerRef.current)
+        }
+        pinScrollTimerRef.current = setTimeout(() => {
+          pinScrollTimerRef.current = null
           listRef.current?.scrollToIndex(newIndex, { align: 'auto' })
         }, 50)
       }
@@ -447,11 +477,12 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
     return assistant.topics
   }, [assistant.topics, pinTopicsToTop])
 
-  // Filter topics based on search text (only in manage mode)
+  // Filter topics based on search text (manage mode on desktop, always available on Android)
   // Supports: case-insensitive, space-separated keywords (all must match)
-  const deferredSearchText = useDeferredValue(searchText)
+  const activeSearchQuery = isManageMode ? searchText : runtimeCapabilities.android ? mobileSearchText : ''
+  const deferredSearchText = useDeferredValue(activeSearchQuery)
   const filteredTopics = useMemo(() => {
-    if (!isManageMode || !deferredSearchText.trim()) {
+    if (!deferredSearchText.trim()) {
       return sortedTopics
     }
     // Split by spaces and filter out empty strings
@@ -467,7 +498,125 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
       const lowerName = topic.name.toLowerCase()
       return keywords.every((keyword) => lowerName.includes(keyword))
     })
-  }, [sortedTopics, deferredSearchText, isManageMode])
+  }, [sortedTopics, deferredSearchText])
+
+  const moveTopicOrder = useCallback(
+    (topicId: string, direction: 'up' | 'down' | 'top') => {
+      const idx = assistant.topics.findIndex((item) => item.id === topicId)
+      if (idx === -1) return
+      const targetIdx = direction === 'top' ? 0 : direction === 'up' ? idx - 1 : idx + 1
+      if (targetIdx < 0 || targetIdx >= assistant.topics.length || targetIdx === idx) return
+      const next = [...assistant.topics]
+      const [moved] = next.splice(idx, 1)
+      next.splice(targetIdx, 0, moved)
+      updateTopics(next)
+    },
+    [assistant.topics, updateTopics]
+  )
+
+  const openMobileTopicSheet = useCallback(
+    (topic: Topic) => {
+      const idx = assistant.topics.findIndex((item) => item.id === topic.id)
+      const topicName = topic.name.replace('`', '')
+      const items: MobileActionSheetItem[] = [
+        {
+          key: 'pin',
+          label: topic.pinned ? t('chat.topics.unpin') : t('chat.topics.pin'),
+          icon: topic.pinned ? <PinOffIcon size={18} /> : <PinIcon size={18} />,
+          onClick: () => onPinTopic(topic)
+        },
+        ...(idx > 0
+          ? [
+              {
+                key: 'move-top',
+                label: t('mobile.sort.moveTop'),
+                icon: <ArrowUpToLine size={18} />,
+                onClick: () => moveTopicOrder(topic.id, 'top')
+              },
+              {
+                key: 'move-up',
+                label: t('mobile.sort.moveUp'),
+                icon: <ArrowUp size={18} />,
+                onClick: () => moveTopicOrder(topic.id, 'up')
+              }
+            ]
+          : []),
+        ...(idx >= 0 && idx < assistant.topics.length - 1
+          ? [
+              {
+                key: 'move-down',
+                label: t('mobile.sort.moveDown'),
+                icon: <ArrowDown size={18} />,
+                onClick: () => moveTopicOrder(topic.id, 'down')
+              }
+            ]
+          : []),
+        {
+          key: 'rename',
+          label: t('chat.topics.edit.title'),
+          icon: <EditIcon size={18} />,
+          onClick: async () => {
+            const name = await PromptPopup.show({
+              title: t('chat.topics.edit.title'),
+              message: '',
+              defaultValue: topic.name || ''
+            })
+            if (name && topic.name !== name) {
+              updateTopic({ ...topic, name, isNameManuallyEdited: true })
+            }
+          }
+        },
+        {
+          key: 'copy-md',
+          label: t('chat.topics.copy.md'),
+          icon: <CopyIcon size={18} />,
+          onClick: () => copyTopicAsMarkdown(topic)
+        },
+        {
+          key: 'clear',
+          label: t('chat.topics.clear.title'),
+          icon: <BrushCleaning size={18} />,
+          onClick: () => {
+            window.modal.confirm({
+              title: t('chat.input.clear.title'),
+              content: t('chat.input.clear.content'),
+              centered: true,
+              okButtonProps: { danger: true },
+              onOk: () => onClearMessages(topic)
+            })
+          }
+        },
+        {
+          key: 'manage',
+          label: t('chat.topics.manage.title'),
+          icon: <ListChecks size={18} />,
+          onClick: enterManageMode
+        },
+        ...(assistant.topics.length > 1 && !topic.pinned
+          ? [
+              {
+                key: 'delete',
+                label: t('common.delete'),
+                icon: <DeleteIcon size={18} />,
+                danger: true,
+                onClick: () => {
+                  window.modal.confirm({
+                    title: t('chat.topics.delete.title'),
+                    content: t('chat.topics.delete.content'),
+                    centered: true,
+                    okButtonProps: { danger: true },
+                    onOk: () => onDeleteTopic(topic)
+                  })
+                }
+              }
+            ]
+          : [])
+      ]
+
+      void MobileActionSheet.show({ title: topicName, items })
+    },
+    [assistant.topics, enterManageMode, moveTopicOrder, onClearMessages, onDeleteTopic, onPinTopic, t, updateTopic]
+  )
 
   const singlealone = topicPosition === 'right' && position === 'right'
 
@@ -478,21 +627,35 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
         className="topics-tab"
         list={filteredTopics}
         onUpdate={updateTopics}
+        estimateSize={useCallback(() => (runtimeCapabilities.android ? 54 : 38), [])}
         style={{ height: '100%', padding: '8px 0 10px 10px', paddingBottom: isManageMode ? 70 : 10 }}
         itemContainerStyle={{ paddingBottom: '8px' }}
         header={
-          <HeaderRow>
-            <AddButton onClick={() => EventEmitter.emit(EVENT_NAMES.ADD_NEW_TOPIC)}>
-              {t('chat.add.topic.title')}
-            </AddButton>
-            <Tooltip title={t('chat.topics.manage.title')} mouseEnterDelay={0.5}>
-              <HeaderIconButton
-                onClick={isManageMode ? exitManageMode : enterManageMode}
-                className={isManageMode ? 'active' : ''}>
-                <ListChecks size={14} />
-              </HeaderIconButton>
-            </Tooltip>
-          </HeaderRow>
+          <>
+            {runtimeCapabilities.android && !isManageMode && (
+              <MobileTopicSearchWrap>
+                <Input
+                  prefix={<Search size={15} color="var(--color-text-3)" />}
+                  placeholder={t('chat.topics.manage.search.placeholder')}
+                  value={mobileSearchText}
+                  onChange={(e) => setMobileSearchText(e.target.value)}
+                  allowClear
+                />
+              </MobileTopicSearchWrap>
+            )}
+            <HeaderRow>
+              <AddButton onClick={() => EventEmitter.emit(EVENT_NAMES.ADD_NEW_TOPIC)}>
+                {t('chat.add.topic.title')}
+              </AddButton>
+              <Tooltip title={t('chat.topics.manage.title')} mouseEnterDelay={0.5}>
+                <HeaderIconButton
+                  onClick={isManageMode ? exitManageMode : enterManageMode}
+                  className={isManageMode ? 'active' : ''}>
+                  <ListChecks size={14} />
+                </HeaderIconButton>
+              </Tooltip>
+            </HeaderRow>
+          </>
         }
         disabled={isManageMode}>
         {(topic) => {
@@ -568,39 +731,53 @@ export const Topics: React.FC<Props> = ({ assistant: _assistant, activeTopic, se
                       {topicName}
                     </TopicName>
                   )}
-                  {!topic.pinned && (
-                    <Tooltip
-                      placement="bottom"
-                      mouseEnterDelay={0.7}
-                      mouseLeaveDelay={0}
-                      title={
-                        <div style={{ fontSize: '12px', opacity: 0.8, fontStyle: 'italic' }}>
-                          {t('chat.topics.delete.shortcut', { key: isMac ? '⌘' : 'Ctrl' })}
-                        </div>
-                      }>
-                      <MenuButton
-                        className="menu"
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey) {
-                            void handleConfirmDelete(topic, e)
-                          } else if (deletingTopicId === topic.id) {
-                            void handleConfirmDelete(topic, e)
-                          } else {
-                            handleDeleteClick(topic.id, e)
-                          }
-                        }}>
-                        {deletingTopicId === topic.id ? (
-                          <DeleteIcon size={14} color="var(--color-error)" style={{ pointerEvents: 'none' }} />
-                        ) : (
-                          <XIcon size={14} color="var(--color-text-3)" style={{ pointerEvents: 'none' }} />
-                        )}
-                      </MenuButton>
-                    </Tooltip>
-                  )}
-                  {topic.pinned && (
-                    <MenuButton className="pin">
-                      <PinIcon size={14} color="var(--color-text-3)" />
-                    </MenuButton>
+                  {runtimeCapabilities.android && !isManageMode ? (
+                    <MobileRowMoreButton
+                      type="button"
+                      aria-label={t('common.more')}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        openMobileTopicSheet(topic)
+                      }}>
+                      <MoreHorizontal size={18} />
+                    </MobileRowMoreButton>
+                  ) : (
+                    <>
+                      {!topic.pinned && (
+                        <Tooltip
+                          placement="bottom"
+                          mouseEnterDelay={0.7}
+                          mouseLeaveDelay={0}
+                          title={
+                            <div style={{ fontSize: '12px', opacity: 0.8, fontStyle: 'italic' }}>
+                              {t('chat.topics.delete.shortcut', { key: isMac ? '⌘' : 'Ctrl' })}
+                            </div>
+                          }>
+                          <MenuButton
+                            className="menu"
+                            onClick={(e) => {
+                              if (e.ctrlKey || e.metaKey) {
+                                void handleConfirmDelete(topic, e)
+                              } else if (deletingTopicId === topic.id) {
+                                void handleConfirmDelete(topic, e)
+                              } else {
+                                handleDeleteClick(topic.id, e)
+                              }
+                            }}>
+                            {deletingTopicId === topic.id ? (
+                              <DeleteIcon size={14} color="var(--color-error)" style={{ pointerEvents: 'none' }} />
+                            ) : (
+                              <XIcon size={14} color="var(--color-text-3)" style={{ pointerEvents: 'none' }} />
+                            )}
+                          </MenuButton>
+                        </Tooltip>
+                      )}
+                      {topic.pinned && (
+                        <MenuButton className="pin">
+                          <PinIcon size={14} color="var(--color-text-3)" />
+                        </MenuButton>
+                      )}
+                    </>
                   )}
                 </TopicNameContainer>
                 {topicPrompt && (
@@ -696,7 +873,26 @@ const TopicNameContainer = styled.div`
   flex-direction: row;
   align-items: center;
   gap: 4px;
-  height: 20px;
+  min-height: 20px;
+`
+
+const MobileTopicSearchWrap = styled.div`
+  padding: 0 10px 8px 0;
+`
+
+const MobileRowMoreButton = styled.button`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -10px -8px -10px 0;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-text-2);
+  flex-shrink: 0;
+  cursor: pointer;
 `
 
 const TopicName = styled.div`
@@ -738,7 +934,7 @@ const PendingIndicator = styled.div.attrs({
   top: 15px;
   border-radius: 50%;
   background-color: var(--color-status-warning);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-status-warning) 18%, transparent);
+  box-shadow: 0 0 0 3px var(--color-warning-ring);
 `
 
 const FulfilledIndicator = styled.div.attrs({
@@ -752,7 +948,7 @@ const FulfilledIndicator = styled.div.attrs({
   top: 15px;
   border-radius: 50%;
   background-color: var(--color-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 16%, transparent);
+  box-shadow: 0 0 0 3px var(--color-primary-ring);
 `
 
 const TopicPromptText = styled.div`
@@ -818,7 +1014,7 @@ const HeaderIconButton = styled.div`
   &.active {
     color: var(--color-primary);
     background-color: var(--color-primary-mute);
-    border-color: color-mix(in srgb, var(--color-primary) 22%, transparent);
+    border-color: var(--color-primary-border-subtle);
 
     &:hover {
       background-color: var(--color-primary-mute);

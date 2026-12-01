@@ -4,8 +4,7 @@ import * as path from 'path'
 import { sortedObjectByKeys } from './sort'
 
 const localesDir = path.join(__dirname, '../src/renderer/src/i18n/locales')
-const translateDir = path.join(__dirname, '../src/renderer/src/i18n/translate')
-const baseLocale = process.env.TRANSLATION_BASE_LOCALE ?? 'en-us'
+const baseLocale = process.env.TRANSLATION_BASE_LOCALE ?? 'zh-cn'
 const baseFileName = `${baseLocale}.json`
 const baseFilePath = path.join(localesDir, baseFileName)
 
@@ -114,15 +113,10 @@ function syncTranslations() {
     }
   }
 
-  const localeFiles = fs
+  const files = fs
     .readdirSync(localesDir)
     .filter((file) => file.endsWith('.json') && file !== baseFileName)
     .map((filename) => path.join(localesDir, filename))
-  const translateFiles = fs
-    .readdirSync(translateDir)
-    .filter((file) => file.endsWith('.json') && file !== baseFileName)
-    .map((filename) => path.join(translateDir, filename))
-  const files = [...localeFiles, ...translateFiles]
 
   // Sync keys
   for (const filePath of files) {

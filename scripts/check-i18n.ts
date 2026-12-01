@@ -49,6 +49,27 @@ function checkRecursively(target: I18N, template: I18N): void {
   }
 }
 
+function checkBaseStructure(obj: I18N, pathPrefix: string = ''): void {
+  const entries = Object.entries(obj)
+  if (pathPrefix && entries.length === 0) {
+    throw new Error(`存在空对象 ${pathPrefix}`)
+  }
+  for (const [key, value] of entries) {
+    const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key
+    if (key.includes('.')) {
+      throw new Error(`应该使用严格嵌套结构 ${fullPath}`)
+    }
+    if (typeof value === 'string') {
+      continue
+    }
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      checkBaseStructure(value, fullPath)
+      continue
+    }
+    throw new Error(`属性 ${fullPath} 必须是字符串或嵌套对象`)
+  }
+}
+
 function isSortedI18N(obj: I18N): boolean {
   return JSON.stringify(obj) === JSON.stringify(sortedObjectByKeys(obj))
 }
@@ -104,6 +125,9 @@ function checkTranslations() {
   if (duplicateKeys.length > 0) {
     throw new Error(`主模板文件 ${baseFileName} 存在以下重复键：\n${duplicateKeys.join('\n')}`)
   }
+
+  // 检查主模板嵌套结构（避免单语言文件时漏检 flat key 或空对象）
+  checkBaseStructure(baseJson)
 
   // 检查主模板是否有序
   if (!isSortedI18N(baseJson)) {

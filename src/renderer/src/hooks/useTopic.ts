@@ -78,10 +78,6 @@ export function useTopic(assistant: Assistant, topicId?: string) {
   return assistant?.topics.find((topic) => topic.id === topicId)
 }
 
-export function getTopic(assistant: Assistant, topicId: string) {
-  return assistant?.topics.find((topic) => topic.id === topicId)
-}
-
 export async function getTopicById(topicId: string) {
   const assistants = store.getState().assistants.assistants
   const topics = assistants.map((assistant) => assistant.topics).flat()

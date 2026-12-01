@@ -21,6 +21,7 @@ import { isNativeTauriRuntime, RESTORE_COMMITTED_SETTING_ID } from './restoreRec
 const logger = loggerService.withContext('BackupService')
 const ZOTERO_8_USER_AGENT = 'Zotero/8.0'
 const LEGACY_PERSIST_KEY = 'persist:cherry-studio'
+const MAX_BACKUP_JSON_BYTES = 512 * 1024 * 1024
 
 // 重试删除WebDAV文件的辅助函数
 async function deleteWebdavFileWithRetry(fileName: string, webdavConfig: WebDavConfig, maxRetries = 3) {
@@ -191,9 +192,81 @@ function unwrapExtractedBackup(raw: unknown): { payload: string; restoreId: stri
 
 export async function restore() {
   const notificationService = NotificationService.getInstance()
-  const file = await window.api.file.open({
-    filters: [{ name: '备份文件', extensions: ['bak', 'zip', 'json', 'lich13backup'] }]
-  })
+
+  if (
+    isNativeTauriRuntime() &&
+    !runtimeCapabilities.android &&
+    typeof window.api?.backup?.pickBackupFile === 'function' &&
+    typeof window.api?.backup?.restoreFromPath === 'function'
+  ) {
+    const pickedPath = await window.api.backup.pickBackupFile()
+    if (!pickedPath) return
+    let unpackedRestoreId: string | null = null
+    let handedOffToHandleData = false
+    try {
+      const restoreData = await window.api.backup.restoreFromPath(pickedPath)
+      if (restoreData !== undefined && restoreData !== null) {
+        const unwrapped = unwrapExtractedBackup(restoreData)
+        unpackedRestoreId = unwrapped.restoreId
+        const data = JSON.parse(unwrapped.payload)
+        handedOffToHandleData = true
+        await handleData(data, { restoreId: unpackedRestoreId })
+      } else {
+        void notificationService.send({
+          id: uuid(),
+          type: 'success',
+          title: i18n.t('common.success'),
+          message: i18n.t('message.restore.success'),
+          silent: false,
+          timestamp: Date.now(),
+          source: 'backup',
+          channel: 'system'
+        })
+        return
+      }
+
+      void notificationService.send({
+        id: uuid(),
+        type: 'success',
+        title: i18n.t('common.success'),
+        message: i18n.t('message.restore.success'),
+        silent: false,
+        timestamp: Date.now(),
+        source: 'backup',
+        channel: 'system'
+      })
+    } catch (error) {
+      if (!handedOffToHandleData && unpackedRestoreId && isNativeTauriRuntime()) {
+        await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch((rollbackErr) =>
+          logger.warn('Failed to clean up staged restore after desktop picker error:', rollbackErr as Error)
+        )
+      }
+      if (error instanceof Error && error.name === 'AbortError') return
+      logger.error('restore: Error restoring backup file:', error as Error)
+      window.modal.error({
+        title: i18n.t('error.backup.file_format'),
+        content: error instanceof Error ? error.message : String(error),
+        centered: true
+      })
+    }
+    return
+  }
+
+  let file: Awaited<ReturnType<typeof window.api.file.open>>
+  try {
+    file = await window.api.file.open({
+      filters: [{ name: '备份文件', extensions: ['bak', 'zip', 'json', 'lich13backup'] }]
+    })
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') return
+    logger.error('restore: Error opening backup file:', error as Error)
+    window.modal.error({
+      title: i18n.t('error.backup.file_format'),
+      content: error instanceof Error ? error.message : String(error),
+      centered: true
+    })
+    return
+  }
 
   if (file) {
     let unpackedRestoreId: string | null = null
@@ -229,6 +302,9 @@ export async function restore() {
         }
       } else {
         // Legacy .bak format
+        if (typeof file.size === 'number' && file.size > MAX_BACKUP_JSON_BYTES) {
+          throw new Error('Backup file exceeds maximum supported size (512 MiB)')
+        }
         const data = JSON.parse(await window.api.zip.decompress(file.content))
         handedOffToHandleData = true
         await handleData(data)
@@ -246,7 +322,9 @@ export async function restore() {
       })
     } catch (error) {
       if (!handedOffToHandleData && unpackedRestoreId && isNativeTauriRuntime()) {
-        await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch(() => {})
+        await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch((rollbackErr) =>
+          logger.warn('Failed to roll back staged backup restore:', rollbackErr as Error)
+        )
       }
       if (error instanceof Error && error.name === 'AbortError') return
       logger.error('restore: Error restoring backup file:', error as Error)
@@ -257,7 +335,9 @@ export async function restore() {
       })
     } finally {
       if (typeof pickedPath === 'string' && pickedPath.startsWith('memory://')) {
-        await window.api?.file?.delete?.(pickedPath).catch(() => {})
+        await window.api?.file
+          ?.delete?.(pickedPath)
+          .catch((cleanupErr) => logger.warn('Failed to clean up temporary memory backup file:', cleanupErr as Error))
       }
     }
   }
@@ -301,11 +381,13 @@ export async function reset() {
 export async function backupToWebdav({
   showMessage = false,
   customFileName = '',
-  autoBackupProcess = false
+  autoBackupProcess = false,
+  maxUploadAttempts
 }: {
   showMessage?: boolean
   customFileName?: string
   autoBackupProcess?: boolean
+  maxUploadAttempts?: number
 } = {}): Promise<boolean> {
   const notificationService = NotificationService.getInstance()
   if (isManualBackupRunning) {
@@ -341,7 +423,7 @@ export async function backupToWebdav({
   }
   const finalFileName = ensureBackupFileName(customFileName, buildDefaultBackupFileName(deviceName, systemType))
   const maxBackups = Number(webdavMaxBackups) || 0
-  const webdavConfig: WebDavConfig = {
+  const webdavConfig: WebDavConfig & { maxUploadAttempts?: number } = {
     webdavHost,
     webdavUser,
     webdavPass,
@@ -349,7 +431,8 @@ export async function backupToWebdav({
     fileName: finalFileName,
     skipBackupFile: webdavSkipBackupFile,
     disableStream: webdavDisableStream,
-    userAgent
+    userAgent,
+    ...(typeof maxUploadAttempts === 'number' ? { maxUploadAttempts } : {})
   }
 
   // 上传文件 - Use direct backup method (copy IndexedDB/LocalStorage directories)
@@ -502,7 +585,9 @@ export async function restoreFromWebdav(fileName?: string) {
     await handleData(parsed, { restoreId: unpackedRestoreId })
   } catch (error) {
     if (!handedOffToHandleData && unpackedRestoreId && isNativeTauriRuntime()) {
-      await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch(() => {})
+      await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch((rollbackErr) =>
+        logger.warn('Failed to roll back staged WebDAV backup restore:', rollbackErr as Error)
+      )
     }
     logger.error('[Backup] Error downloading file from WebDAV:', error as Error)
     window.toast.error(i18n.t('error.backup.file_format'))
@@ -673,71 +758,42 @@ export function startAutoSync(immediate = false, type?: BackupType) {
       isLocalAutoBackupRunning = true
     }
 
-    const maxRetries = 4
+    const nativeWebdavRetry = backupType === 'webdav' && isNativeTauriRuntime()
+    const maxRetries = nativeWebdavRetry ? 1 : 4
     let retryCount = 0
 
-    while (retryCount < maxRetries) {
-      try {
-        logger.verbose(`${logPrefix} Starting auto backup... (attempt ${retryCount + 1}/${maxRetries})`)
-
-        if (backupType === 'webdav') {
-          await backupToWebdav({ autoBackupProcess: true })
-          store.dispatch(
-            setWebDAVSyncState({
-              lastSyncError: null,
-              lastSyncTime: Date.now(),
-              syncing: false
-            })
-          )
-        } else if (backupType === 'local') {
-          await backupToLocal({ autoBackupProcess: true })
-          store.dispatch(
-            setLocalBackupSyncState({
-              lastSyncError: null,
-              lastSyncTime: Date.now(),
-              syncing: false
-            })
-          )
-        }
-
-        // 重置运行状态
-        if (backupType === 'webdav') {
-          isWebdavAutoBackupRunning = false
-        } else if (backupType === 'local') {
-          isLocalAutoBackupRunning = false
-        }
-
-        scheduleNextBackup('fromNow', backupType)
-        break
-      } catch (error: any) {
-        retryCount++
-        if (retryCount === maxRetries) {
-          logger.error(`${logPrefix} Auto backup failed after all retries:`, error)
+    try {
+      while (retryCount < maxRetries) {
+        try {
+          logger.verbose(`${logPrefix} Starting auto backup... (attempt ${retryCount + 1}/${maxRetries})`)
 
           if (backupType === 'webdav') {
+            await backupToWebdav({
+              autoBackupProcess: true,
+              ...(nativeWebdavRetry ? { maxUploadAttempts: 4 } : {})
+            })
             store.dispatch(
               setWebDAVSyncState({
-                lastSyncError: 'Auto backup failed',
+                lastSyncError: null,
                 lastSyncTime: Date.now(),
                 syncing: false
               })
             )
           } else if (backupType === 'local') {
+            await backupToLocal({ autoBackupProcess: true })
             store.dispatch(
               setLocalBackupSyncState({
-                lastSyncError: 'Auto backup failed',
+                lastSyncError: null,
                 lastSyncTime: Date.now(),
                 syncing: false
               })
             )
           }
 
-          await window.modal.error({
-            title: i18n.t('message.backup.failed'),
-            content: `${logPrefix} ${new Date().toLocaleString()} ` + error.message
-          })
-
-          scheduleNextBackup('fromNow', backupType)
+          const stillEnabled =
+            backupType === 'webdav'
+              ? webdavAutoSyncStarted && isWebdavAutoBackupRunning
+              : localAutoSyncStarted && isLocalAutoBackupRunning
 
           // 重置运行状态
           if (backupType === 'webdav') {
@@ -745,25 +801,87 @@ export function startAutoSync(immediate = false, type?: BackupType) {
           } else if (backupType === 'local') {
             isLocalAutoBackupRunning = false
           }
-        } else {
-          const backoffDelay = Math.pow(2, retryCount - 1) * 10000 - 3000
-          logger.warn(`${logPrefix} Failed, retry ${retryCount}/${maxRetries} after ${backoffDelay / 1000}s`)
 
-          await new Promise((resolve) => setTimeout(resolve, backoffDelay))
-
-          // 检查是否被用户停止
-          let currentRunning: boolean
-          if (backupType === 'webdav') {
-            currentRunning = isWebdavAutoBackupRunning
-          } else {
-            currentRunning = isLocalAutoBackupRunning
+          if (stillEnabled) {
+            scheduleNextBackup('fromNow', backupType)
           }
-
-          if (!currentRunning) {
-            logger.info(`${logPrefix} retry cancelled by user, exit`)
+          break
+        } catch (error: any) {
+          const stillEnabled =
+            backupType === 'webdav'
+              ? webdavAutoSyncStarted && isWebdavAutoBackupRunning
+              : localAutoSyncStarted && isLocalAutoBackupRunning
+          if (!stillEnabled) {
+            logger.info(`${logPrefix} auto backup cancelled by user, exit`)
             break
           }
+
+          retryCount++
+          if (retryCount === maxRetries) {
+            logger.error(`${logPrefix} Auto backup failed after all retries:`, error)
+
+            if (backupType === 'webdav') {
+              store.dispatch(
+                setWebDAVSyncState({
+                  lastSyncError: 'Auto backup failed',
+                  lastSyncTime: Date.now(),
+                  syncing: false
+                })
+              )
+            } else if (backupType === 'local') {
+              store.dispatch(
+                setLocalBackupSyncState({
+                  lastSyncError: 'Auto backup failed',
+                  lastSyncTime: Date.now(),
+                  syncing: false
+                })
+              )
+            }
+
+            await window.modal.error({
+              title: i18n.t('message.backup.failed'),
+              content: `${logPrefix} ${new Date().toLocaleString()} ` + (error?.message ?? String(error))
+            })
+
+            const rescheduleEnabled = backupType === 'webdav' ? webdavAutoSyncStarted : localAutoSyncStarted
+            if (rescheduleEnabled) {
+              scheduleNextBackup('fromNow', backupType)
+            }
+
+            // 重置运行状态
+            if (backupType === 'webdav') {
+              isWebdavAutoBackupRunning = false
+            } else if (backupType === 'local') {
+              isLocalAutoBackupRunning = false
+            }
+          } else {
+            const backoffDelay = Math.pow(2, retryCount - 1) * 10000 - 3000
+            logger.warn(`${logPrefix} Failed, retry ${retryCount}/${maxRetries} after ${backoffDelay / 1000}s`)
+
+            await new Promise((resolve) => setTimeout(resolve, backoffDelay))
+
+            // 检查是否被用户停止
+            const currentRunning = backupType === 'webdav' ? isWebdavAutoBackupRunning : isLocalAutoBackupRunning
+
+            if (!currentRunning) {
+              logger.info(`${logPrefix} retry cancelled by user, exit`)
+              if (backupType === 'webdav') {
+                store.dispatch(setWebDAVSyncState({ syncing: false }))
+              } else {
+                store.dispatch(setLocalBackupSyncState({ syncing: false }))
+              }
+              break
+            }
+          }
         }
+      }
+    } finally {
+      if (backupType === 'webdav') {
+        isWebdavAutoBackupRunning = false
+        store.dispatch(setWebDAVSyncState({ syncing: false }))
+      } else if (backupType === 'local') {
+        isLocalAutoBackupRunning = false
+        store.dispatch(setLocalBackupSyncState({ syncing: false }))
       }
     }
   }
@@ -783,6 +901,9 @@ export function stopAutoSync(type?: BackupType) {
       clearTimeout(webdavSyncTimeout)
       webdavSyncTimeout = null
     }
+    if (isWebdavAutoBackupRunning) {
+      store.dispatch(setWebDAVSyncState({ syncing: false }))
+    }
     isWebdavAutoBackupRunning = false
     webdavAutoSyncStarted = false
   } else if (type === 'local') {
@@ -790,6 +911,9 @@ export function stopAutoSync(type?: BackupType) {
       logger.info('[LocalAutoSync] Stopping auto sync')
       clearTimeout(localSyncTimeout)
       localSyncTimeout = null
+    }
+    if (isLocalAutoBackupRunning) {
+      store.dispatch(setLocalBackupSyncState({ syncing: false }))
     }
     isLocalAutoBackupRunning = false
     localAutoSyncStarted = false
@@ -1061,7 +1185,9 @@ export async function restoreFromLocal(fileName: string) {
     return true
   } catch (error) {
     if (!handedOffToHandleData && unpackedRestoreId && isNativeTauriRuntime()) {
-      await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch(() => {})
+      await invoke('finish_backup_restore', { commit: false, restoreId: unpackedRestoreId }).catch((rollbackErr) =>
+        logger.warn('Failed to roll back staged WebDAV backup restore:', rollbackErr as Error)
+      )
     }
     if (error instanceof Error && error.name === 'AbortError') {
       return false

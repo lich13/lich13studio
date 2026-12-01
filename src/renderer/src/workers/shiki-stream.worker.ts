@@ -24,6 +24,7 @@ interface WorkerRequest {
   theme?: string
   languages?: string[]
   themes?: string[]
+  expectExisting?: boolean
 }
 
 interface WorkerResponse {
@@ -183,10 +184,29 @@ const createHighlighter = createBundledHighlighter({
 
 let highlighter: HighlighterGeneric<any, any> | null = null
 const resolvedLanguageAliases = new Map<string, string>()
+const loadingLanguagePromises = new Map<string, Promise<string>>()
+const loadingThemePromises = new Map<string, Promise<string>>()
+const callerQueues = new Map<string, Promise<void>>()
+
+const enqueueCallerTask = <T>(callerId: string, task: () => Promise<T>): Promise<T> => {
+  const prev = callerQueues.get(callerId) ?? Promise.resolve()
+  const run = prev.then(task, task)
+  const settled = run.then(
+    () => undefined,
+    () => undefined
+  )
+  callerQueues.set(callerId, settled)
+  void settled.finally(() => {
+    if (callerQueues.get(callerId) === settled) {
+      callerQueues.delete(callerId)
+    }
+  })
+  return run
+}
 
 const tokenizerMap = new LRUCache<string, ShikiStreamTokenizer>({
   max: 100,
-  ttl: 1000 * 60 * 15,
+  ttl: 1000 * 60 * 30,
   updateAgeOnGet: true,
   dispose: (value) => {
     if (value) value.clear()
@@ -202,72 +222,120 @@ async function initHighlighter(themes: string[], languages: string[]): Promise<v
   })
 }
 
-async function ensureLanguageAndThemeLoaded(
-  language: string,
-  theme: string
-): Promise<{ actualLanguage: string; actualTheme: string }> {
+async function ensureLanguageLoaded(language: string): Promise<string> {
   if (!highlighter) {
     throw new Error('Highlighter not initialized')
   }
 
   const normalizedLang = language.trim().toLowerCase() || 'text'
-  let actualLanguage = resolvedLanguageAliases.get(normalizedLang) ?? normalizedLang
-  let actualTheme = theme
-
-  if (!highlighter.getLoadedLanguages().includes(actualLanguage)) {
-    try {
-      if (['text', 'ansi'].includes(actualLanguage)) {
-        await highlighter.loadLanguage(actualLanguage as SpecialLanguage)
-      } else {
-        const languageImportFn = BUNDLED_LANGUAGES[normalizedLang]
-        if (!languageImportFn) {
-          throw new Error(`Unsupported language: ${normalizedLang}`)
-        }
-        const langData = await languageImportFn()
-        const rawList = Array.isArray(langData?.default)
-          ? langData.default
-          : Array.isArray(langData)
-            ? langData
-            : [langData?.default ?? langData]
-        const canonicalName = rawList[rawList.length - 1]?.name
-        if (typeof canonicalName === 'string' && canonicalName.length > 0) {
-          actualLanguage = canonicalName
-        }
-        if (!highlighter.getLoadedLanguages().includes(actualLanguage)) {
-          await highlighter.loadLanguage(langData)
-        }
-      }
-      resolvedLanguageAliases.set(normalizedLang, actualLanguage)
-    } catch {
-      await highlighter.loadLanguage('text')
-      actualLanguage = 'text'
-      resolvedLanguageAliases.set(normalizedLang, 'text')
-    }
+  const cachedAlias = resolvedLanguageAliases.get(normalizedLang)
+  if (cachedAlias && highlighter.getLoadedLanguages().includes(cachedAlias)) {
+    return cachedAlias
   }
 
-  if (!highlighter.getLoadedThemes().includes(theme)) {
-    try {
-      const themeImportFn = BUNDLED_THEMES[theme]
-      if (!themeImportFn) {
-        throw new Error(`Unsupported web bundle theme: ${theme}`)
-      }
-      const themeData = await themeImportFn()
-      await highlighter.loadTheme(themeData)
-    } catch (error) {
-      logger.debug(`Worker: Failed to load theme '${theme}', falling back to 'one-light':`, error as Error)
-      const oneLightTheme = await BUNDLED_THEMES['one-light']()
-      await highlighter.loadTheme(oneLightTheme)
-      actualTheme = 'one-light'
-    }
+  const inflight = loadingLanguagePromises.get(normalizedLang)
+  if (inflight) {
+    return inflight
   }
 
+  const activeHighlighter = highlighter
+  const loadPromise = (async () => {
+    let actualLanguage = cachedAlias ?? normalizedLang
+    if (!activeHighlighter.getLoadedLanguages().includes(actualLanguage)) {
+      try {
+        if (['text', 'ansi'].includes(actualLanguage)) {
+          await activeHighlighter.loadLanguage(actualLanguage as SpecialLanguage)
+        } else {
+          const languageImportFn = BUNDLED_LANGUAGES[normalizedLang]
+          if (!languageImportFn) {
+            throw new Error(`Unsupported language: ${normalizedLang}`)
+          }
+          const langData = await languageImportFn()
+          const rawList = Array.isArray(langData?.default)
+            ? langData.default
+            : Array.isArray(langData)
+              ? langData
+              : [langData?.default ?? langData]
+          const canonicalName = rawList[rawList.length - 1]?.name
+          if (typeof canonicalName === 'string' && canonicalName.length > 0) {
+            actualLanguage = canonicalName
+          }
+          if (!activeHighlighter.getLoadedLanguages().includes(actualLanguage)) {
+            await activeHighlighter.loadLanguage(langData)
+          }
+        }
+        resolvedLanguageAliases.set(normalizedLang, actualLanguage)
+      } catch {
+        await activeHighlighter.loadLanguage('text')
+        actualLanguage = 'text'
+        resolvedLanguageAliases.set(normalizedLang, 'text')
+      }
+    }
+    return actualLanguage
+  })().finally(() => {
+    loadingLanguagePromises.delete(normalizedLang)
+  })
+
+  loadingLanguagePromises.set(normalizedLang, loadPromise)
+  return loadPromise
+}
+
+async function ensureThemeLoaded(theme: string): Promise<string> {
+  if (!highlighter) {
+    throw new Error('Highlighter not initialized')
+  }
+
+  if (highlighter.getLoadedThemes().includes(theme)) {
+    return theme
+  }
+
+  const inflight = loadingThemePromises.get(theme)
+  if (inflight) {
+    return inflight
+  }
+
+  const activeHighlighter = highlighter
+  const loadPromise = (async () => {
+    let actualTheme = theme
+    if (!activeHighlighter.getLoadedThemes().includes(theme)) {
+      try {
+        const themeImportFn = BUNDLED_THEMES[theme]
+        if (!themeImportFn) {
+          throw new Error(`Unsupported web bundle theme: ${theme}`)
+        }
+        const themeData = await themeImportFn()
+        await activeHighlighter.loadTheme(themeData)
+      } catch (error) {
+        logger.debug(`Worker: Failed to load theme '${theme}', falling back to 'one-light':`, error as Error)
+        if (!activeHighlighter.getLoadedThemes().includes('one-light')) {
+          const oneLightTheme = await BUNDLED_THEMES['one-light']()
+          await activeHighlighter.loadTheme(oneLightTheme)
+        }
+        actualTheme = 'one-light'
+      }
+    }
+    return actualTheme
+  })().finally(() => {
+    loadingThemePromises.delete(theme)
+  })
+
+  loadingThemePromises.set(theme, loadPromise)
+  return loadPromise
+}
+
+async function ensureLanguageAndThemeLoaded(
+  language: string,
+  theme: string
+): Promise<{ actualLanguage: string; actualTheme: string }> {
+  const [actualLanguage, actualTheme] = await Promise.all([ensureLanguageLoaded(language), ensureThemeLoaded(theme)])
   return { actualLanguage, actualTheme }
 }
 
 async function getStreamTokenizer(callerId: string, language: string, theme: string): Promise<ShikiStreamTokenizer> {
   const cacheKey = `${callerId}-${language}-${theme}`
-  if (tokenizerMap.has(cacheKey)) {
-    return tokenizerMap.get(cacheKey)!
+  const existing = tokenizerMap.get(cacheKey)
+  if (existing) {
+    return existing
   }
 
   if (!highlighter) {
@@ -290,21 +358,23 @@ async function highlightCodeChunk(
   callerId: string,
   chunk: string,
   language: string,
-  theme: string
+  theme: string,
+  expectExisting = false
 ): Promise<HighlightChunkResult> {
-  try {
-    const tokenizer = await getStreamTokenizer(callerId, language, theme)
-    const result = await tokenizer.enqueue(chunk)
+  const cacheKey = `${callerId}-${language}-${theme}`
+  if (expectExisting && !tokenizerMap.has(cacheKey)) {
     return {
-      lines: [...result.stable, ...result.unstable],
-      recall: result.recall
+      lines: [],
+      recall: 0,
+      missingTokenizer: true
     }
-  } catch (error) {
-    logger.error('Worker failed to highlight code chunk:', error as Error)
-    return {
-      lines: (chunk || '').split('\n').map((line) => [{ content: line, offset: 0 }]),
-      recall: 0
-    }
+  }
+
+  const tokenizer = await getStreamTokenizer(callerId, language, theme)
+  const result = await tokenizer.enqueue(chunk)
+  return {
+    lines: [...result.stable, ...result.unstable],
+    recall: result.recall
   }
 }
 
@@ -365,7 +435,14 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
           throw new Error('Highlighter not initialized')
         }
         if (e.data.callerId && e.data.chunk !== undefined && e.data.language && e.data.theme) {
-          const result = await highlightCodeChunk(e.data.callerId, e.data.chunk, e.data.language, e.data.theme)
+          const callerId = e.data.callerId
+          const chunk = e.data.chunk
+          const language = e.data.language
+          const theme = e.data.theme
+          const expectExisting = Boolean(e.data.expectExisting)
+          const result = await enqueueCallerTask(callerId, () =>
+            highlightCodeChunk(callerId, chunk, language, theme, expectExisting)
+          )
           self.postMessage({ id, type: 'highlight-result', result } as WorkerResponse)
         } else {
           throw new Error('Missing required highlight parameters')
@@ -398,7 +475,10 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
 
       case 'cleanup':
         if (e.data.callerId) {
-          cleanupTokenizer(e.data.callerId)
+          const callerId = e.data.callerId
+          await enqueueCallerTask(callerId, async () => {
+            cleanupTokenizer(callerId)
+          })
           self.postMessage({ id, type: 'cleanup-result', result: { success: true } } as WorkerResponse)
         } else {
           throw new Error('Missing callerId for cleanup')
@@ -408,6 +488,9 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       case 'dispose':
         tokenizerMap.clear()
         resolvedLanguageAliases.clear()
+        loadingLanguagePromises.clear()
+        loadingThemePromises.clear()
+        callerQueues.clear()
         highlighter?.dispose()
         highlighter = null
         self.postMessage({ id, type: 'dispose-result', result: { success: true } } as WorkerResponse)

@@ -1,11 +1,14 @@
-import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd'
+import type { DropResult } from '@hello-pangea/dnd'
+import { useLazyDnd } from '@renderer/components/DraggableList/useLazyDnd'
 import { DeleteIcon } from '@renderer/components/Icons'
 import { Box } from '@renderer/components/Layout'
 import { TopView } from '@renderer/components/TopView'
 import { useAssistants } from '@renderer/hooks/useAssistant'
 import { useTags } from '@renderer/hooks/useTags'
+import { runtimeCapabilities } from '@renderer/services/mobile/runtime'
 import { Button, Empty, Modal } from 'antd'
 import isEmpty from 'lodash/isEmpty'
+import { ArrowDown, ArrowUp } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
@@ -24,6 +27,7 @@ const PopupContainer: React.FC<Props> = ({ title, resolve }) => {
   const { assistants, updateAssistants } = useAssistants()
   const { t } = useTranslation()
   const [tags, setTags] = useState(allTags)
+  const dnd = useLazyDnd()
 
   const onOk = () => {
     setOpen(false)
@@ -58,15 +62,18 @@ const PopupContainer: React.FC<Props> = ({ title, resolve }) => {
     })
   }
 
-  const handleDragEnd = (result) => {
-    if (!result.destination) return
-
+  const moveTag = (fromIndex: number, toIndex: number) => {
+    if (toIndex < 0 || toIndex >= tags.length || fromIndex === toIndex) return
     const items = Array.from(tags)
-    const [reorderedItem] = items.splice(result.source.index, 1)
-    items.splice(result.destination.index, 0, reorderedItem)
-
+    const [reorderedItem] = items.splice(fromIndex, 1)
+    items.splice(toIndex, 0, reorderedItem)
     setTags(items)
     updateTagsOrder(items)
+  }
+
+  const handleDragEnd = (result: DropResult) => {
+    if (!result.destination) return
+    moveTag(result.source.index, result.destination.index)
   }
 
   AssistantTagsPopup.hide = onCancel
@@ -83,33 +90,80 @@ const PopupContainer: React.FC<Props> = ({ title, resolve }) => {
       centered>
       <Container>
         {tags.length > 0 ? (
-          <DragDropContext onDragEnd={handleDragEnd}>
-            <Droppable droppableId="tags">
-              {(provided) => (
-                <div {...provided.droppableProps} ref={provided.innerRef}>
-                  {tags.map((tag, index) => (
-                    <Draggable key={tag} draggableId={tag} index={index}>
-                      {(provided) => (
-                        <TagItem ref={provided.innerRef} {...provided.draggableProps} {...provided.dragHandleProps}>
-                          <Box mr={8}>{tag}</Box>
-                          <Button
-                            type="text"
-                            icon={<DeleteIcon size={16} className="lucide-custom" />}
-                            danger
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              onDelete(tag)
-                            }}
-                          />
-                        </TagItem>
-                      )}
-                    </Draggable>
-                  ))}
-                  {provided.placeholder}
-                </div>
-              )}
-            </Droppable>
-          </DragDropContext>
+          dnd ? (
+            <dnd.DragDropContext onDragEnd={handleDragEnd}>
+              <dnd.Droppable droppableId="tags">
+                {(provided) => (
+                  <div {...provided.droppableProps} ref={provided.innerRef}>
+                    {tags.map((tag, index) => (
+                      <dnd.Draggable key={tag} draggableId={tag} index={index}>
+                        {(provided) => (
+                          <TagItem ref={provided.innerRef} {...provided.draggableProps} {...provided.dragHandleProps}>
+                            <Box mr={8}>{tag}</Box>
+                            <Button
+                              type="text"
+                              icon={<DeleteIcon size={16} className="lucide-custom" />}
+                              danger
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onDelete(tag)
+                              }}
+                            />
+                          </TagItem>
+                        )}
+                      </dnd.Draggable>
+                    ))}
+                    {provided.placeholder}
+                  </div>
+                )}
+              </dnd.Droppable>
+            </dnd.DragDropContext>
+          ) : (
+            <div>
+              {tags.map((tag, index) => (
+                <TagItem key={tag}>
+                  <Box mr={8}>{tag}</Box>
+                  <TagActions>
+                    {runtimeCapabilities.android && (
+                      <>
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label={t('mobile.sort.moveUp')}
+                          disabled={index === 0}
+                          icon={<ArrowUp size={15} />}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            moveTag(index, index - 1)
+                          }}
+                        />
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label={t('mobile.sort.moveDown')}
+                          disabled={index === tags.length - 1}
+                          icon={<ArrowDown size={15} />}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            moveTag(index, index + 1)
+                          }}
+                        />
+                      </>
+                    )}
+                    <Button
+                      type="text"
+                      icon={<DeleteIcon size={16} className="lucide-custom" />}
+                      danger
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onDelete(tag)
+                      }}
+                    />
+                  </TagActions>
+                </TagItem>
+              ))}
+            </div>
+          )
         ) : (
           <Empty description="" />
         )}
@@ -117,6 +171,12 @@ const PopupContainer: React.FC<Props> = ({ title, resolve }) => {
     </Modal>
   )
 }
+
+const TagActions = styled.div`
+  display: flex;
+  align-items: center;
+  gap: 4px;
+`
 
 const Container = styled.div`
   padding: 12px 0;

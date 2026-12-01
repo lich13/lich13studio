@@ -46,7 +46,9 @@ const PopupContainer: React.FC<Props> = ({ resolve }) => {
           paddingBottom: isMobile ? 0 : 16
         },
         body: {
-          height: isMobile ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))' : '80vh',
+          height: isMobile
+            ? 'calc(var(--mobile-viewport-height, 100vh) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))'
+            : '80vh',
           maxHeight: 'inherit',
           padding: 0
         }

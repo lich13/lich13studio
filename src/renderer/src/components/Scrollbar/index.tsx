@@ -1,6 +1,6 @@
 import throttle from 'lodash/throttle'
 import type { FC } from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import styled from 'styled-components'
 
 export interface ScrollbarProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'onScroll'> {
@@ -9,8 +9,20 @@ export interface ScrollbarProps extends Omit<React.HTMLAttributes<HTMLDivElement
 }
 
 const Scrollbar: FC<ScrollbarProps> = ({ ref: passedRef, children, onScroll: externalOnScroll, ...htmlProps }) => {
-  const [isScrolling, setIsScrolling] = useState(false)
-  const timeoutRef = useRef<NodeJS.Timeout | null>(null)
+  const internalRef = useRef<HTMLDivElement | null>(null)
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const setMergedRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      internalRef.current = el
+      if (typeof passedRef === 'function') {
+        passedRef(el)
+      } else if (passedRef && typeof passedRef === 'object') {
+        ;(passedRef as React.MutableRefObject<HTMLDivElement | null>).current = el
+      }
+    },
+    [passedRef]
+  )
 
   const clearScrollingTimeout = useCallback(() => {
     if (timeoutRef.current) {
@@ -20,10 +32,10 @@ const Scrollbar: FC<ScrollbarProps> = ({ ref: passedRef, children, onScroll: ext
   }, [])
 
   const handleScroll = useCallback(() => {
-    setIsScrolling(true)
+    internalRef.current?.classList.add('is-scrolling')
     clearScrollingTimeout()
     timeoutRef.current = setTimeout(() => {
-      setIsScrolling(false)
+      internalRef.current?.classList.remove('is-scrolling')
       timeoutRef.current = null
     }, 1500)
   }, [clearScrollingTimeout])
@@ -33,12 +45,9 @@ const Scrollbar: FC<ScrollbarProps> = ({ ref: passedRef, children, onScroll: ext
     handleScroll
   ])
 
-  // Combined scroll handler
   const combinedOnScroll = useCallback(() => {
     throttledInternalScrollHandler()
-    if (externalOnScroll) {
-      externalOnScroll()
-    }
+    externalOnScroll?.()
   }, [throttledInternalScrollHandler, externalOnScroll])
 
   useEffect(() => {
@@ -49,25 +58,24 @@ const Scrollbar: FC<ScrollbarProps> = ({ ref: passedRef, children, onScroll: ext
   }, [throttledInternalScrollHandler, clearScrollingTimeout])
 
   return (
-    <ScrollBarContainer
-      {...htmlProps} // Pass other HTML attributes
-      $isScrolling={isScrolling}
-      onScroll={combinedOnScroll} // Use the combined handler
-      ref={passedRef}>
+    <ScrollBarContainer {...htmlProps} onScroll={combinedOnScroll} ref={setMergedRef}>
       {children}
     </ScrollBarContainer>
   )
 }
 
-const ScrollBarContainer = styled.div<{ $isScrolling: boolean }>`
+const ScrollBarContainer = styled.div`
   overflow-y: auto;
   scrollbar-gutter: stable;
   &::-webkit-scrollbar-thumb {
     transition: background 2s ease;
-    background: ${(props) => (props.$isScrolling ? 'var(--color-scrollbar-thumb)' : 'transparent')};
+    background: transparent;
     &:hover {
       background: var(--color-scrollbar-thumb-hover);
     }
+  }
+  &.is-scrolling::-webkit-scrollbar-thumb {
+    background: var(--color-scrollbar-thumb);
   }
 `
 

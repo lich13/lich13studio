@@ -6,7 +6,7 @@ import { resolveModelCapabilities } from './capabilities'
 import { isDeepSeekHybridInferenceModel } from './reasoning'
 
 // Tool calling models
-export const FUNCTION_CALLING_MODELS = [
+const FUNCTION_CALLING_MODELS = [
   'gpt-4o',
   'gpt-4o-mini',
   'gpt-4',
@@ -57,7 +57,7 @@ const FUNCTION_CALLING_EXCLUDED_MODELS = [
   'deepseek-v3.2-speciale'
 ]
 
-export const FUNCTION_CALLING_REGEX = new RegExp(
+const FUNCTION_CALLING_REGEX = new RegExp(
   `\\b(?!(?:${FUNCTION_CALLING_EXCLUDED_MODELS.join('|')})\\b)(?:${FUNCTION_CALLING_MODELS.join('|')})\\b`,
   'i'
 )

@@ -17,7 +17,6 @@ export interface RuntimeState {
   avatar: string
   searching: boolean
   filesPath: string
-  resourcesPath: string
   export: ExportState
   chat: ChatState
 }
@@ -26,7 +25,6 @@ const initialState: RuntimeState = {
   avatar: UserAvatar,
   searching: false,
   filesPath: '',
-  resourcesPath: '',
   export: {
     isExporting: false
   },
@@ -50,9 +48,6 @@ const runtimeSlice = createSlice({
     },
     setFilesPath: (state, action: PayloadAction<string>) => {
       state.filesPath = action.payload
-    },
-    setResourcesPath: (state, action: PayloadAction<string>) => {
-      state.resourcesPath = action.payload
     },
     setExportState: (state, action: PayloadAction<Partial<ExportState>>) => {
       state.export = { ...state.export, ...action.payload }
@@ -79,7 +74,6 @@ export const {
   setAvatar,
   setSearching,
   setFilesPath,
-  setResourcesPath,
   setExportState,
   toggleMultiSelectMode,
   setSelectedMessageIds,

@@ -91,7 +91,7 @@ const InputWrapper = styled.div`
   padding: 6px;
   border: 1px solid var(--color-border);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--color-background) 92%, var(--color-background-soft));
+  background: var(--color-input-elevated);
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.09);
   -webkit-app-region: none;
 
@@ -135,10 +135,10 @@ const SendButton = styled(Button)<{ $primary: boolean }>`
   height: 30px;
   align-items: center;
   justify-content: center;
-  border: 1px solid ${({ $primary }) => ($primary ? 'color-mix(in srgb, var(--color-primary) 44%, var(--color-border))' : 'transparent')};
+  border: 1px solid ${({ $primary }) => ($primary ? 'var(--color-primary-border-soft)' : 'transparent')};
   border-radius: 8px;
   color: ${({ $primary }) => ($primary ? 'var(--color-primary)' : 'var(--color-text-secondary)')};
-  background: ${({ $primary }) => ($primary ? 'color-mix(in srgb, var(--color-primary) 10%, transparent)' : 'transparent')};
+  background: ${({ $primary }) => ($primary ? 'var(--color-primary-bg-soft)' : 'transparent')};
 
   &:hover {
     color: ${({ $primary }) => ($primary ? 'var(--color-primary)' : 'var(--color-text)')};

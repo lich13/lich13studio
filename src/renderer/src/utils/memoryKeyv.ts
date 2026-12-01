@@ -8,8 +8,6 @@ export class MemoryKeyv {
     this.maxEntries = maxEntries
   }
 
-  async init(): Promise<void> {}
-
   get<T = any>(key: string): T | undefined {
     if (!this.store.has(key)) return undefined
     const value = this.store.get(key)
@@ -38,4 +36,11 @@ export class MemoryKeyv {
   clear(): void {
     this.store.clear()
   }
+}
+
+export function ensureMemoryKeyv(): MemoryKeyv {
+  if (!window.keyv) {
+    window.keyv = new MemoryKeyv()
+  }
+  return window.keyv
 }

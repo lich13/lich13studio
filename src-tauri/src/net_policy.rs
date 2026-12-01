@@ -288,6 +288,8 @@ fn build_pinned_client_builder(
     };
     ClientBuilder::new()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(2)
         .dns_resolver(resolver)
         .redirect(redirect_policy)

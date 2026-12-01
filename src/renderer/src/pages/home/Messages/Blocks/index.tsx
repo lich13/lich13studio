@@ -4,7 +4,6 @@ import type { RootState } from '@renderer/store'
 import type { ImageMessageBlock, Message, MessageBlock } from '@renderer/types/newMessage'
 import { MessageBlockStatus, MessageBlockType } from '@renderer/types/newMessage'
 import { isMainTextBlock, isMessageProcessing, isToolBlock, isVideoBlock } from '@renderer/utils/messageUtils/is'
-import { AnimatePresence, motion, type Variants } from 'motion/react'
 import React, { Suspense, useMemo } from 'react'
 import { shallowEqual, useSelector } from 'react-redux'
 import styled from 'styled-components'
@@ -31,32 +30,11 @@ interface AnimatedBlockWrapperProps {
   enableAnimation: boolean
 }
 
-const blockWrapperVariants: Variants = {
-  visible: {
-    opacity: 1,
-    x: 0,
-    transition: { duration: 0.3, type: 'spring', bounce: 0 }
-  },
-  hidden: {
-    opacity: 0,
-    x: 10
-  },
-  static: {
-    opacity: 1,
-    x: 0,
-    transition: { duration: 0 }
-  }
-}
-
 const AnimatedBlockWrapper: React.FC<AnimatedBlockWrapperProps> = ({ children, enableAnimation }) => {
   return (
-    <motion.div
-      className="block-wrapper"
-      variants={blockWrapperVariants}
-      initial={enableAnimation ? 'hidden' : 'static'}
-      animate={enableAnimation ? 'visible' : 'static'}>
+    <div className={enableAnimation ? 'block-wrapper animation-block-enter' : 'block-wrapper'}>
       <ErrorBoundary fallbackComponent={BlockErrorFallback}>{children}</ErrorBoundary>
-    </motion.div>
+    </div>
   )
 }
 
@@ -126,7 +104,7 @@ const MessageBlockRenderer: React.FC<Props> = ({ blocks, message }) => {
   const isProcessing = isMessageProcessing(message)
 
   return (
-    <AnimatePresence mode="sync">
+    <>
       {groupedBlocks.map((block) => {
         if (Array.isArray(block)) {
           const groupKey = block.map((b) => b.id).join('-')
@@ -273,7 +251,7 @@ const MessageBlockRenderer: React.FC<Props> = ({ blocks, message }) => {
           />
         </AnimatedBlockWrapper>
       )}
-    </AnimatePresence>
+    </>
   )
 }
 

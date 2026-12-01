@@ -5,11 +5,12 @@ import type {
   OnDragStartResponder,
   ResponderProvided
 } from '@hello-pangea/dnd'
-import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd'
 import Scrollbar from '@renderer/components/Scrollbar'
 import { droppableReorder } from '@renderer/utils'
 import { type ScrollToOptions, useVirtualizer, type VirtualItem } from '@tanstack/react-virtual'
-import { type Key, memo, useCallback, useImperativeHandle, useRef } from 'react'
+import { type Key, memo, useCallback, useImperativeHandle, useLayoutEffect, useRef } from 'react'
+
+import { useLazyDnd } from './useLazyDnd'
 
 export interface DraggableVirtualListRef {
   measure: () => void
@@ -100,6 +101,14 @@ function DraggableVirtualList<T>({
 
   // 虚拟列表滚动容器的 ref
   const parentRef = useRef<HTMLDivElement>(null)
+  const savedScrollTopRef = useRef(0)
+  const dnd = useLazyDnd(!disabled)
+
+  const handleScroll = useCallback(() => {
+    if (parentRef.current) {
+      savedScrollTopRef.current = parentRef.current.scrollTop
+    }
+  }, [])
 
   const virtualizer = useVirtualizer({
     count: list?.length ?? 0,
@@ -108,6 +117,14 @@ function DraggableVirtualList<T>({
     estimateSize: useCallback((index) => _estimateSize?.(index) ?? 50, [_estimateSize]),
     overscan
   })
+
+  useLayoutEffect(() => {
+    const el = parentRef.current
+    if (el && savedScrollTopRef.current > 0) {
+      el.scrollTop = savedScrollTopRef.current
+    }
+    virtualizer.measure()
+  }, [dnd, virtualizer])
 
   useImperativeHandle(
     ref,
@@ -123,6 +140,60 @@ function DraggableVirtualList<T>({
     }),
     [virtualizer]
   )
+
+  if (!dnd) {
+    return (
+      <div
+        className={`${className} draggable-virtual-list`}
+        style={{ height: '100%', display: 'flex', flexDirection: 'column', ...style }}>
+        <Scrollbar
+          ref={parentRef}
+          onScroll={handleScroll}
+          className="virtual-scroller"
+          style={{
+            ...scrollerStyle,
+            height: '100%',
+            width: '100%',
+            overflowY: 'auto',
+            position: 'relative'
+          }}>
+          {header}
+          <div
+            className="virtual-list"
+            style={{
+              height: `${virtualizer.getTotalSize()}px`,
+              width: '100%',
+              position: 'relative'
+            }}>
+            {virtualizer.getVirtualItems().map((virtualItem) => {
+              const item = list[virtualItem.index]
+              return (
+                <div
+                  key={virtualItem.key}
+                  ref={virtualizer.measureElement}
+                  className="draggable-item"
+                  data-index={virtualItem.index}
+                  style={{
+                    ...itemContainerStyle,
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualItem.start}px)`
+                  }}>
+                  <div className="draggable-content" style={itemStyle}>
+                    {item && children(item, virtualItem.index)}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </Scrollbar>
+      </div>
+    )
+  }
+
+  const { DragDropContext, Draggable, Droppable } = dnd
 
   return (
     <div
@@ -158,6 +229,7 @@ function DraggableVirtualList<T>({
             return (
               <Scrollbar
                 ref={setRefs}
+                onScroll={handleScroll}
                 {...provided.droppableProps}
                 className="virtual-scroller"
                 style={{
@@ -178,6 +250,7 @@ function DraggableVirtualList<T>({
                   {virtualizer.getVirtualItems().map((virtualItem) => (
                     <VirtualRow
                       key={virtualItem.key}
+                      Draggable={Draggable}
                       virtualItem={virtualItem}
                       list={list}
                       itemStyle={itemStyle}
@@ -201,7 +274,7 @@ function DraggableVirtualList<T>({
  * 渲染单个可拖拽的虚拟列表项，高度为动态测量
  */
 const VirtualRow = memo(
-  ({ virtualItem, list, children, itemStyle, itemContainerStyle, virtualizer, disabled }: any) => {
+  ({ Draggable, virtualItem, list, children, itemStyle, itemContainerStyle, virtualizer, disabled }: any) => {
     const item = list[virtualItem.index]
     const draggableId = String(virtualItem.key)
     return (

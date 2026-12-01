@@ -63,6 +63,7 @@ overrides:
   "http-cache-semantics@>=4.0.0 <4.3.0": "^4.3.0"
   "source-map-js@>=1.0.0 <1.2.2": "^1.2.2"
   "proxy-addr@>=2.0.0 <2.0.8": "^2.0.8"
+  "cross-spawn@>=7.0.0 <7.1.0": "^7.1.0"
   "@modelcontextprotocol/sdk@>=1.0.0 <1.31.0": "^1.31.0"
   "@codemirror/state": "6.5.4"
   "@codemirror/view": "6.39.16"
@@ -91,13 +92,9 @@ allowBuilds:
 # 仅限无法通过补丁/次版本升级修复的高危告警（见 docs/zh/guides/development.md）
 auditConfig:
   ignoreGhsas:
-    - GHSA-c475-qrg2-pj4r # basic-ftp
-    - GHSA-mp2f-45pm-3cg9 # decompress
-    - GHSA-hrh2-vp3x-79xf # decompress
     - GHSA-22p9-wv53-3rq4 # linkify-it
     - GHSA-v245-v573-v5vm # linkify-it
     - GHSA-35jh-r3h4-6jhm # lodash
     - GHSA-4xc9-xhrj-v574 # lodash
     - GHSA-jf85-cpcp-j695 # lodash
     - GHSA-p6mc-m468-83gw # lodash
-    - GHSA-c8x8-7fp4-3x9w # prosemirror-view

@@ -1,6 +1,5 @@
 import type { ThemeMode } from '@renderer/types'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import { AnimatePresence, motion } from 'motion/react'
 import { useState } from 'react'
 import styled from 'styled-components'
 
@@ -16,24 +15,20 @@ export const CollapsibleSettingGroup = styled(({ title, children, defaultExpande
         </div>
         {extra && <div onClick={(e) => e.stopPropagation()}>{extra}</div>}
       </GroupHeader>
-      <AnimatePresence initial={false}>
-        {isExpanded && (
-          <ContentContainer
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.2 }}>
-            <div>{children}</div>
-          </ContentContainer>
-        )}
-      </AnimatePresence>
+      {isExpanded && (
+        <ContentContainer>
+          <div>{children}</div>
+        </ContentContainer>
+      )}
     </SettingGroup>
   )
 })`
   margin-bottom: 4px;
 `
 
-const SettingGroup = styled.div<{ theme?: ThemeMode }>`
+const SettingGroup = styled.div.withConfig({
+  shouldForwardProp: (prop) => prop !== 'theme'
+})<{ theme?: ThemeMode }>`
   padding: 0 5px;
   width: 100%;
   margin-top: 0;
@@ -57,6 +52,6 @@ const GroupTitle = styled.div`
   font-size: 14px;
 `
 
-const ContentContainer = styled(motion.div)`
+const ContentContainer = styled.div`
   overflow: hidden;
 `

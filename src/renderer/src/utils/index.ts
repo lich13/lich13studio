@@ -1,9 +1,4 @@
-import { loggerService } from '@logger'
-import type { Model, ModelType } from '@renderer/types'
 import type { ModalFuncProps } from 'antd'
-import isEqual from 'lodash/isEqual'
-
-const logger = loggerService.withContext('Utils')
 
 /**
  * 异步执行一个函数。
@@ -25,33 +20,6 @@ export const delay = (seconds: number): Promise<any> => {
       resolve(true)
     }, seconds * 1000)
   })
-}
-
-/**
- * 等待异步函数返回 true。
- * @param {() => Promise<any>} fn 要等待的异步函数
- * @param {number} [interval=200] 检查间隔时间（毫秒）
- * @param {number} [stopTimeout=60000] 停止等待的超时时间（毫秒）
- * @returns {Promise<any>} 异步函数返回 true 后的 Promise
- */
-export const waitAsyncFunction = (
-  fn: () => Promise<any>,
-  interval: number = 200,
-  stopTimeout: number = 60000
-): Promise<any> => {
-  let timeout = false
-  const timer = setTimeout(() => (timeout = true), stopTimeout)
-
-  return (async function check(): Promise<any> {
-    if (await fn()) {
-      clearTimeout(timer)
-      return Promise.resolve()
-    } else if (!timeout) {
-      return delay(interval / 1000).then(check)
-    } else {
-      return Promise.resolve()
-    }
-  })()
 }
 
 export const uuid = () => crypto.randomUUID()
@@ -82,67 +50,6 @@ export function getErrorMessage(error: any): string {
 }
 
 /**
- * 移除字符串中的引号。
- * @param {string} str 输入字符串
- * @returns {string} 新字符串
- */
-export function removeQuotes(str: string): string {
-  return str.replace(/['"]+/g, '')
-}
-
-/**
- * 移除字符串中的特殊字符。
- * @param {string} str 输入字符串
- * @returns {string} 新字符串
- */
-export function removeSpecialCharacters(str: string): string {
-  // First remove newlines and quotes, then remove other special characters
-  return str.replace(/[\n"]/g, '').replace(/[\p{M}\p{P}]/gu, '')
-}
-
-/**
- * 检查 URL 是否是有效的代理 URL。
- * @param {string} url 代理 URL
- * @returns {boolean} 是否有效
- */
-export const isValidProxyUrl = (url: string): boolean => {
-  return url.includes('://')
-}
-
-/**
- * 动态加载 JavaScript 脚本。
- * @param url 脚本的 URL 地址
- * @returns Promise<void> 脚本加载成功或失败的 Promise
- */
-export function loadScript(url: string) {
-  return new Promise((resolve, reject) => {
-    const script = document.createElement('script')
-    script.type = 'text/javascript'
-    script.src = url
-
-    script.onload = resolve
-    script.onerror = reject
-
-    document.head.appendChild(script)
-  })
-}
-
-/**
- * 检查 URL 是否包含路径部分。
- * @param {string} url 输入 URL 字符串
- * @returns {boolean} 如果 URL 包含路径则返回 true，否则返回 false
- */
-export function hasPath(url: string): boolean {
-  try {
-    const parsedUrl = new URL(url)
-    return parsedUrl.pathname !== '/' && parsedUrl.pathname !== ''
-  } catch (error) {
-    logger.error('Invalid URL:', error as Error)
-    return false
-  }
-}
-
-/**
  * 显示确认模态框。
  * @param {ModalFuncProps} params 模态框参数
  * @returns {Promise<boolean>} 用户确认返回 true，取消返回 false
@@ -156,29 +63,6 @@ export function modalConfirm(params: ModalFuncProps): Promise<boolean> {
       onCancel: () => resolve(false)
     })
   })
-}
-
-/**
- * 检查对象是否包含特定键。
- * @param {any} obj 输入对象
- * @param {string} key 要检查的键
- * @returns {boolean} 包含该键则返回 true，否则返回 false
- */
-export function hasObjectKey(obj: any, key: string): boolean {
-  if (typeof obj !== 'object' || obj === null) {
-    return false
-  }
-
-  return Object.keys(obj).includes(key)
-}
-
-export function isUserSelectedModelType(model: Model, type: ModelType): boolean | undefined {
-  const t = model.capabilities?.find((t) => t.type === type)
-  return t ? t.isUserSelected : undefined
-}
-
-export function uniqueObjectArray<T>(array: T[]): T[] {
-  return array.filter((obj, index, self) => index === self.findIndex((t) => isEqual(t, obj)))
 }
 
 export * from './api'
